@@ -221,3 +221,12 @@ __marimo__/
 
 # Streamlit
 .streamlit/secrets.toml
+
+# DATA304 local inputs and generated outputs
+/catalog.json
+/train_gold.json
+/test_queries.json
+/artifacts/
+
+# macOS Finder metadata
+.DS_Store
