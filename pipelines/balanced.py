@@ -47,7 +47,7 @@ def equal_review_quotas(lengths, budget):
     return allocated
 
 
-def balanced_inputs(groups, limit, tokenizer):
+def balanced_inputs(groups, limit, tokenizer, *, select=None):
     reviews, fields = groups[:5], groups[5:]
     review_lengths, field_lengths = [len(g) for g in reviews], [len(g) for g in fields]
     pair_specials = tokenizer.num_special_tokens_to_add(pair=True)
@@ -74,7 +74,7 @@ def balanced_inputs(groups, limit, tokenizer):
     for i, (tokens, count) in enumerate(zip(reviews, review_counts)):
         if i:
             review_tokens.append(tokenizer.sep_token_id)
-        review_tokens.extend(tokens[:count])
+        review_tokens.extend(tokens[:count] if select is None else select(i, count))
     product_tokens = [token for tokens, count in zip(fields, field_counts) for token in tokens[:count]]
     pair = tokenizer.build_inputs_with_special_tokens(review_tokens, product_tokens)
     retained = review_counts + field_counts
@@ -119,6 +119,10 @@ def balanced_batch(tokenizer, reviews, products, limit, device):
     """Build the audited BERT inputs with right padding to the longest pair."""
     examples = [balanced_inputs((*review, *product), limit, tokenizer)
                 for review, product in zip(reviews, products)]
+    return pad_examples(tokenizer, examples, device)
+
+
+def pad_examples(tokenizer, examples, device):
     width = max(len(ids) for ids, _, _ in examples)
     ids = np.full((len(examples), width), tokenizer.pad_token_id, dtype=np.int64)
     types = np.zeros_like(ids)

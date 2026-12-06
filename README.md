@@ -342,3 +342,48 @@ Each budget applies to one invocation. The report records the measured
 benchmark throughput and estimated runtimes. With a 256-query proxy, the
 experiment scores 102,400 proxy pairs and 800,000 full-validation pairs,
 besides the 288,000 training pairs. FINAL at depth 100 scores 1,985,800 pairs.
+
+## V7 and V6.3
+
+Select `EXPERIMENT = "V6.3"` in the notebook. `SMOKE` uses synthetic data.
+On SageMaker, keep `BERT_DEVICE = "auto"` and point `V6_RETRIEVER` at the
+selected V5.1 checkpoint and `V62_V61_REPORT` at the prior proxy report.
+Run `EXPERIMENT` with Restart Kernel → Run All.
+
+- V5.1 retrieves 500 candidates per query. V7 learns a 128-dimensional
+  projection on the V5.1 BERT backbone, with 128 query tokens split across
+  the five reviews and 96 product tokens. Masked MaxSim works in small
+  chunks against a memory-mapped FP16 product index. Each epoch uses four
+  V5.1 hard negatives plus four distinct random negatives per training query.
+- V7 validates both epochs over the full validation split. Candidate
+  Recall@100 selects the epoch, with Recall@200 breaking ties. V5.1 remains
+  the candidate generator if neither candidate recall criterion improves in
+  that order. Recall@500 measures the shared shortlist ceiling.
+- V6.3 assigns the same 60/40 token budgets as V6.2 but uses a 512-token
+  limit. It embeds sentence text once with frozen V5.1 and uses each
+  candidate's V5.1 product vector to select sentences from the review.
+  It reserves 25% of each review quota for opening context by default.
+  It fills the remaining quota with complete sentences where possible and
+  restores original order. Review text itself stays in memory during the run.
+- V6.3 trains a fresh BERT-base cross-encoder on 16,000 training queries for
+  two epochs. It chooses the checkpoint by fused Recall@10 on the original
+  proxy at depth 200 and scores full validation at depths 100 and 200.
+  The report compares V6.3 with the V6.2 depth-200 baseline of 0.62525.
+
+The preflight benchmark runs before full training and records warm-up and
+steady-state timing, projected disk use, and estimated runtime under
+`artifacts/V6.3/<run>/report.json`. Set `V7_BENCHMARK_ONLY = True` for a
+preflight-only session. The run stops before full training if projected
+disk use or `V7_MAX_ESTIMATED_HOURS` is exceeded. MaxSim can be
+host-bandwidth bound, especially during training-candidate refinement and
+final inference. Each V7 product index uses roughly 1.23 GB on the course
+catalog at the default projection dimension. Sentence cache size depends
+on the sentence count. The budget `V63_BUDGET_MINUTES` applies per
+invocation. Rerun with the same model settings after a budget pause to reuse
+completed shards and recover the training state.
+
+After reviewing validation, switch to `FINAL`. Set `V63_FINAL_DEPTH` to
+50, 100, or 200. FINAL preserves the initial V5.1 retrieval depth of 500 and
+reuses the selected checkpoints without training or validation. The default
+submission path is
+`artifacts/V6.3/<run>/final-depth-200/2022320108_final.csv`.

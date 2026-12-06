@@ -42,7 +42,7 @@ def cross_scores(reviews, products, tokenizer, model, device, bf16):
 
 
 def training_step(reviews, groups, products, tokenizer, model, device, bf16,
-                  optimizer, scheduler, microbatch):
+                  optimizer, scheduler, microbatch, *, forward=cross_scores):
     """Accumulate gradients over query groups with one optimizer update."""
     model.train()
     optimizer.zero_grad(set_to_none=True)
@@ -50,7 +50,7 @@ def training_step(reviews, groups, products, tokenizer, model, device, bf16,
     total_loss = 0.0
     for start in range(0, len(groups), microbatch):
         block = groups[start:start + microbatch]
-        logits = cross_scores(
+        logits = forward(
             [row for row in reviews[start:start + len(block)] for _ in range(width)],
             [products[i] for i in block.ravel()], tokenizer, model, device, bf16,
         ).reshape(len(block), width)
@@ -70,7 +70,7 @@ def training_step(reviews, groups, products, tokenizer, model, device, bf16,
 
 
 @torch.inference_mode()
-def score_pairs(reviews, candidates, products, tokenizer, model, device, bf16, batch_size, deadline):
+def score_pairs(reviews, candidates, products, tokenizer, model, device, bf16, batch_size, deadline, *, forward=cross_scores):
     model.eval()
     scores = np.empty(candidates.shape, dtype=np.float32)
     flat = candidates.ravel()
@@ -78,7 +78,7 @@ def score_pairs(reviews, candidates, products, tokenizer, model, device, bf16, b
     for start in range(0, len(flat), batch_size):
         auto_guard(deadline)
         stop = min(start + batch_size, len(flat))
-        values = cross_scores(
+        values = forward(
             [reviews[i // width] for i in range(start, stop)],
             [products[i] for i in flat[start:stop]], tokenizer, model, device, bf16,
         )
@@ -89,7 +89,7 @@ def score_pairs(reviews, candidates, products, tokenizer, model, device, bf16, b
 
 
 def score_cache(folder, reviews, candidates, products, tokenizer, model, device, bf16,
-                batch_size, deadline):
+                batch_size, deadline, *, forward=cross_scores):
     folder.mkdir(parents=True, exist_ok=True)
     blocks = []
     timing_file = folder / "timing.json"
@@ -101,7 +101,7 @@ def score_cache(folder, reviews, candidates, products, tokenizer, model, device,
         def build():
             began = time.monotonic()
             scored = score_pairs(reviews[start:start + len(block)], block, products, tokenizer, model,
-                                 device, bf16, batch_size, deadline)
+                                 device, bf16, batch_size, deadline, forward=forward)
             timing["seconds"] += time.monotonic() - began
             timing["pairs"] += block.size
             return scored
@@ -116,22 +116,30 @@ def score_cache(folder, reviews, candidates, products, tokenizer, model, device,
 
 
 def benchmark(base, device, bf16, reviews, groups, products, inference_reviews, inference_items,
-              deadline):
+              deadline, *, forward=cross_scores, warmup=False):
     """Test memory and throughput on the real input lengths before training."""
     group_batch = settings.V6_TRAIN_BATCH
     microbatch = group_batch
     score_batch = settings.V6_SCORE_BATCH
+    warmup_seconds = {}
 
     def measure_train(micro):
         model = BertReranker(encoder).to(device)
         optimizer, schedule = v5_optimizer(model, PEAK_LR, 2)
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
+        if warmup:
+            warm_started = time.monotonic()
+            training_step(reviews, groups, products, tokenizer, model, device, bf16,
+                          optimizer, schedule, micro, forward=forward)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
+            warmup_seconds["training"] = time.monotonic() - warm_started
         started = time.monotonic()
         for _ in range(2):
             auto_guard(deadline)
             training_step(reviews, groups, products, tokenizer, model, device, bf16,
-                          optimizer, schedule, micro)
+                          optimizer, schedule, micro, forward=forward)
         elapsed = time.monotonic() - started
         return (2 * groups.size / elapsed,
                 torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None)
@@ -139,9 +147,14 @@ def benchmark(base, device, bf16, reviews, groups, products, inference_reviews, 
     def measure_score(batch):
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
+        if warmup:
+            warm_started = time.monotonic()
+            score_pairs(inference_reviews[:1], inference_items[:1], products, tokenizer, probe_model,
+                        device, bf16, batch, deadline, forward=forward)
+            warmup_seconds["inference"] = time.monotonic() - warm_started
         started = time.monotonic()
         score_pairs(inference_reviews, inference_items, products, tokenizer, probe_model, device,
-                    bf16, batch, deadline)
+                    bf16, batch, deadline, forward=forward)
         elapsed = time.monotonic() - started
         return (inference_items.size / elapsed,
                 torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None)
@@ -175,6 +188,7 @@ def benchmark(base, device, bf16, reviews, groups, products, inference_reviews, 
         "training_peak_cuda_bytes": train_peak, "inference_peak_cuda_bytes": inference_peak,
         "effective_query_batch": group_batch, "training_microbatch": microbatch,
         "inference_batch": score_batch,
+        **({"warmup_seconds": warmup_seconds} if warmup else {}),
     }
 
 
@@ -468,7 +482,7 @@ def run_v62(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_co
 
 def train_epochs(labels, candidates, reviews, products, proxy_reviews, proxy_candidates,
                  proxy_gold, depths, tokenizer, model, device, bf16, runtime, folder,
-                 key, report, deadline, publish):
+                 key, report, deadline, publish, *, forward=cross_scores, stage="V6.2"):
     batch_size = runtime["effective_query_batch"]
     steps = (len(labels) + batch_size - 1) // batch_size
     optimizer, scheduler = v5_optimizer(model, PEAK_LR, EPOCHS * steps)
@@ -484,7 +498,7 @@ def train_epochs(labels, candidates, reviews, products, proxy_reviews, proxy_can
         state = saved["state"]
         report.update(saved["progress"])
         del saved
-        print(f"Resuming V6.2 epoch {state['epoch'] + 1}, batch {state['step']}.", flush=True)
+        print(f"Resuming {stage} epoch {state['epoch'] + 1}, batch {state['step']}.", flush=True)
 
     def persist():
         parts = ("epochs", "best_epoch", "best_proxy_recall_at_10", "training_seconds",
@@ -501,14 +515,14 @@ def train_epochs(labels, candidates, reviews, products, proxy_reviews, proxy_can
                 torch.cuda.reset_peak_memory_stats(device)
             order = np.random.default_rng(settings.SEED + epoch).permutation(len(labels))
             groups = np.column_stack((labels, choose_negatives(candidates, labels, settings.SEED + 100 + epoch)))
-            for step in tqdm(range(state["step"], steps), desc=f"V6.2 epoch {epoch + 1}"):
+            for step in tqdm(range(state["step"], steps), desc=f"{stage} epoch {epoch + 1}"):
                 auto_guard(deadline)
                 selected = order[step * batch_size:(step + 1) * batch_size]
                 torch.manual_seed(settings.SEED + epoch * steps + step)
                 started = time.monotonic()
                 loss = training_step([reviews[i] for i in selected], groups[selected], products,
                                      tokenizer, model, device, bf16, optimizer, scheduler,
-                                     runtime["training_microbatch"])
+                                     runtime["training_microbatch"], forward=forward)
                 elapsed = time.monotonic() - started
                 state["loss"] += loss * len(selected)
                 state["seen"] += len(selected)
@@ -522,7 +536,7 @@ def train_epochs(labels, candidates, reviews, products, proxy_reviews, proxy_can
             persist()
             inference, timing = score_cache(
                 folder / f"proxy-epoch-{epoch + 1}", proxy_reviews, proxy_candidates, products, tokenizer,
-                model, device, bf16, runtime["inference_batch"], deadline,
+                model, device, bf16, runtime["inference_batch"], deadline, forward=forward,
             )
             rows = compare_depths(proxy_candidates, inference, proxy_gold, len(products), depths)
             fused = next(row for row in rows if row["depth"] == max(depths) and row["method"] == "fusion")
@@ -542,7 +556,7 @@ def train_epochs(labels, candidates, reviews, products, proxy_reviews, proxy_can
                 auto_checkpoint(folder / "best.pt", checkpoint)
                 report.update(best_epoch=epoch + 1, best_proxy_recall_at_10=fused["Recall@10"])
                 report["artifacts"]["checkpoint"] = str(folder / "best.pt")
-            print(f"V6.2 epoch {epoch + 1}, fused proxy Recall@10: {fused['Recall@10']:.5f}", flush=True)
+            print(f"{stage} epoch {epoch + 1}, fused proxy Recall@10: {fused['Recall@10']:.5f}", flush=True)
             state.update(epoch=epoch + 1, step=0, loss=0.0, seen=0, training_seconds=0.0)
             persist()
     except AutoBudgetReached:
