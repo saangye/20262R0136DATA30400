@@ -204,7 +204,7 @@ the existing artifact layout to make it an eligible fallback.
 | V1 frozen BERT | 0.01500 | 0.01822 |
 | V3 BM25 + BERT cross-encoder | 0.18150 | Not submitted |
 | V5 supervised BERT | 0.24775 | 0.27092 |
-| V5.1 full-scale BERT | Pending | Pending |
+| V5.1 full-scale BERT (epoch 3) | 0.40750 | 0.44707 |
 
 V5's validation Recall@50, @100, @200, and @500 are **0.5065**,
 **0.6385**, **0.7625**, and **0.8925**, respectively. Public Kaggle scores
@@ -245,3 +245,56 @@ by Recall@10, then Recall@200, then Recall@500. The report at the path in
 completed run, switch only to `"FINAL"` to generate the Kaggle CSV with
 the selected V5.1 checkpoint. That mode performs test inference without
 training or validation and leaves the Kaggle score blank until recorded.
+
+## V6 frozen retrieval and neural reranking
+
+Sync the notebook and `pipelines/` to SageMaker's persistent directory.
+Set `EXPERIMENT = "V6"` and `BERT_DEVICE = "cuda"`. Keep the approved
+base BERT checkpoint, the completed V5.1 `best.pt` and adjacent
+`report.json`, and the completed V3 checkpoint available. The setup
+cell defines their paths. V6 never updates the V5.1 retriever.
+
+1. **SMOKE** checks synthetic training and reranking with the local
+   base checkpoint. It can run on Mac or CUDA without course data.
+2. **EXPERIMENT** benchmarks CUDA throughput, scores the existing V3
+   reranker on 256 held-out queries when its checkpoint is compatible,
+   then trains one cross-encoder from the approved base weights on all
+   16,000 training queries. It uses one positive and eight wrong
+   products sampled across V5.1 ranks 1–8, 9–24, 25–64, and 65–128.
+   Batch size is four query groups (36 pairs), with dynamic padding
+   to the existing 256-token limit and BF16 on supported CUDA devices.
+   Use the 2e-5 peak learning rate with the V5 warmup/decay schedule.
+3. **FINAL** reads the selected full-validation result and runs test
+   inference. It reuses model weights and compatible cached scores,
+   generates missing candidate caches without training, and validates
+   the Kaggle CSV. Submit it manually.
+
+Per-epoch proxy scoring uses one pass for all screened depths. The
+default 51,200-pair limit screens depths 50, 100, and 200 on 256
+queries. Set `V6_PROXY_PAIR_LIMIT = 128000` to also screen 500 if
+the compute budget permits. Both pure cross-encoder ranking and fixed
+weighted reciprocal-rank fusion are compared. Rank fusion uses
+0.75 cross-encoder and 0.25 retriever weight with reciprocal-rank
+offset 20. Every option uses retrieved candidates only at inference.
+Select by proxy Recall@10, breaking ties in favor of smaller depth and
+then pure reranking. Continuing to epoch three requires at least two
+net additional proxy top-10 hits at epoch two. The best feasible
+option gets a full 4,000-query check. If it fails to beat dense V5.1
+on that fold, FINAL reuses V5.1.
+
+Check `V6_EXPERIMENT_MINUTES` (default 360) and
+`V6_FINAL_MINUTES` (default 240) against the remaining AWS allocation.
+The defaults are caps and do not establish available runtime. The
+benchmark reports projected validation and final costs separately, with
+a 20% inference margin. Training gets its own estimate after eight
+batches. Checkpoints are written every 250 batches and at epoch
+boundaries. A budget pause can resume with matching settings. The final
+budget can be raised without retraining. Budget checks are cooperative
+and do not stop SageMaker.
+
+`artifacts/V6/latest.json` points to the consolidated report.
+`artifacts/V6/cache/` contains fingerprinted catalog vectors and
+rankings. The run directory contains the best reranker checkpoint,
+training recovery checkpoint, and reusable row blocks of relevance
+scores. Keep these on persistent SageMaker storage, and back up the
+selected models and reports before AWS access expires December 19.
