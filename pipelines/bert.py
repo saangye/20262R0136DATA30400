@@ -91,5 +91,6 @@ def embedding_diagnostics(queries, products, gold, negative_items, ranked):
                                                           min(len(products), 256), dtype=int)]),
         "positive_cosine_p10_p50_p90": quantiles(positive_cosine),
         "negative_cosine_p10_p50_p90": quantiles(negative_cosine),
+        "paired_cosine_margin_p10_p50_p90": quantiles(positive_cosine - negative_cosine),
         "distinct_top1": len(top), "most_frequent_top1_share": max(top.values()) / len(queries),
     }

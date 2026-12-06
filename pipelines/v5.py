@@ -31,33 +31,82 @@ def mine_v5_negatives(data, rows, vectorizer, index, label, count=None):
                      for items, gold in zip(ranked, data["labels"][rows])])
 
 
-def v5_group_logits(data, rows, negative_items, tokenizer, model, device, count=None):
-    count = settings.V5_NEGATIVES if count is None else count
-    gold = data["labels"][rows]
-    if negative_items.shape != (len(rows), count) or np.any(negative_items == gold[:, None]):
-        raise ValueError("V5 hard-negative groups are misaligned or include a positive")
+def sample_random_negatives(gold, catalog_size, count, seed):
+    """Uniform distinct product IDs, with the positive index removed."""
+    if not 1 <= count < catalog_size:
+        raise ValueError("Not enough catalog products for distinct negatives")
+    rng = np.random.default_rng(seed)
+    sampled = np.stack([rng.choice(catalog_size - 1, count, replace=False) for _ in gold])
+    return sampled + (sampled >= np.asarray(gold)[:, None])
+
+
+def dense_negative_pool(data, rows, tokenizer, model, device, count, products=None):
+    """Mine the training queries against the full catalog in catalog order."""
+    if count >= len(data["documents"]):
+        raise ValueError("Not enough catalog products for dense negatives")
+    model.eval()
+    if products is None:
+        products = encode_bert(data["documents"], tokenizer, model, device, "Mine dense catalog")
+    queries = encode_bert_queries(data["train"], rows, tokenizer, model, device, "Mine training reviews")
+    ranked = rank_bert(queries, products, count + 1, device, "Mine semantic negatives")
+    return np.stack([items[items != gold][:count]
+                     for items, gold in zip(ranked, data["labels"][rows])])
+
+
+def v5_group_columns(gold, negative_items, in_batch):
+    if (negative_items.ndim != 2 or len(negative_items) != len(gold)
+            or np.any(negative_items == gold[:, None])
+            or np.any(np.diff(np.sort(negative_items, axis=1), axis=1) == 0)):
+        raise ValueError("V5 negative groups contain a positive or duplicate")
     groups = np.column_stack((gold, negative_items))
     items, inverse = np.unique(groups, return_inverse=True)
+    indexed = inverse.reshape(groups.shape)
+    if not in_batch:
+        return items, indexed, None
+    # One global column per product. Each row can score its explicit group and
+    # all batch positives. Duplicate positives never become negative columns.
+    allowed = np.zeros((len(gold), len(items)), dtype=bool)
+    allowed[:, np.unique(indexed[:, 0])] = True
+    np.put_along_axis(allowed, indexed, True, axis=1)
+    return items, indexed[:, 0], allowed
+
+
+def v5_group_logits(data, rows, negative_items, tokenizer, model, device, count=None, *,
+                    in_batch=False):
+    count = settings.V5_NEGATIVES if count is None else count
+    gold = data["labels"][rows]
+    if (negative_items.shape != (len(rows), count)
+            or np.any(negative_items < 0) or np.any(negative_items >= len(data["documents"]))):
+        raise ValueError("V5 negative groups are misaligned or out of range")
+    items, columns, allowed = v5_group_columns(gold, negative_items, in_batch)
     texts = [r["text"] for i in rows for r in data["train"][i]["reviews"]]
     vectors = bert_batch_vectors(texts + [data["documents"][i] for i in items],
                                  tokenizer, model, device)
     queries = torch.nn.functional.normalize(vectors[:len(texts)].reshape(len(rows), 5, -1).mean(1))
-    columns = vectors[len(texts):][torch.as_tensor(inverse.reshape(groups.shape), device=device)]
-    return (queries[:, None, :] * columns).sum(-1) / settings.V5_TEMPERATURE
+    products = vectors[len(texts):]
+    if in_batch:
+        scores = (queries @ products.T).float() / settings.V5_TEMPERATURE
+        logits = scores.masked_fill(~torch.as_tensor(allowed, device=device), -torch.inf)
+        return logits, torch.as_tensor(columns, dtype=torch.long, device=device)
+    products = products[torch.as_tensor(columns, device=device)]
+    return (queries[:, None, :] * products).sum(-1) / settings.V5_TEMPERATURE
 
 
-def v5_monitor(data, rows, negatives, tokenizer, model, device):
+def v5_monitor(data, rows, negatives, tokenizer, model, device, *, products=None,
+               cutoffs=None):
     start = time.perf_counter()
     model.eval()
-    products = encode_bert(data["documents"], tokenizer, model, device, "V5 catalog")
+    cutoffs = settings.CUTOFFS if cutoffs is None else cutoffs
+    if products is None:
+        products = encode_bert(data["documents"], tokenizer, model, device, "V5 catalog")
     queries = encode_bert_queries(data["train"], rows, tokenizer, model, device, "V5 validation")
-    ranked = rank_bert(queries, products, max(settings.CUTOFFS), device, "V5 rankings")
+    ranked = rank_bert(queries, products, max(cutoffs), device, "V5 rankings")
     gold = data["labels"][rows]
     groups = np.column_stack((gold, negatives))
     logits = torch.from_numpy((queries[:, None, :] * products[groups]).sum(-1) / settings.V5_TEMPERATURE)
     loss = torch.nn.functional.cross_entropy(logits, torch.zeros(len(rows), dtype=torch.long))
     return {
-        "metrics": evaluate(ranked, gold, len(products)), "held_out_loss": float(loss),
+        "metrics": evaluate(ranked, gold, len(products), cutoffs), "held_out_loss": float(loss),
         "evaluation_seconds": time.perf_counter() - start,
         **embedding_diagnostics(queries, products, gold, negatives[:, 0], ranked),
     }

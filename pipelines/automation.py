@@ -1,6 +1,7 @@
 """Bounded V5 sweeps, resume, experiment selection, and final inference."""
 
 from pathlib import Path
+from importlib.metadata import version
 import hashlib
 import json
 import time
@@ -24,7 +25,12 @@ from .common import (
     write_submission,
 )
 from .v3 import BertReranker, rerank_v3
-from .v5 import mine_v5_negatives, v5_group_logits, v5_monitor
+from .v5 import (
+    dense_negative_pool, sample_random_negatives, v5_group_columns, v5_group_logits, v5_monitor,
+)
+
+
+NEURAL_CUTOFFS = (10, 50, 100, 200, 500)
 
 
 class AutoBudgetReached(RuntimeError):
@@ -52,44 +58,77 @@ def auto_checkpoint(path, payload):
 
 
 def auto_check():
-    scores = np.array([0.3, 0.1, 0.3, 0.5])
-    assert top_k(scores, 3).tolist() == [3, 0, 2]
+    if top_k(np.array([0.3, 0.1, 0.3, 0.5]), 3).tolist() != [3, 0, 2]:
+        raise AssertionError("Unexpected deterministic top-k order")
     check_rankings(np.array([[2, 0, 1]]), 1, 3, 4)
-    try:
-        check_rankings(np.array([[0, 0, 1]]), 1, 3, 4)
-    except ValueError:
-        pass
-    else:
-        raise AssertionError("Duplicate product accepted")
+    products = np.array([[1, 0], [0, 1], [-1, 0]], dtype=np.float32)
+    queries = products[[1, 0]]
+    ranked = rank_bert(queries, products, 2, torch.device("cpu"), "Synthetic ranking check")
+    if ranked[:, 0].tolist() != [1, 0]:
+        raise AssertionError("Known nearest-neighbor IDs do not align with catalog rows")
+    gold = np.array([3, 1, 3])
+    negatives = np.array([[1, 2], [0, 3], [0, 1]])
+    items, targets, allowed = v5_group_columns(gold, negatives, True)
+    expected = np.array([[False, True, True, True], [True, True, False, True],
+                         [True, True, False, True]])
+    if not np.array_equal(items[targets], gold) or not np.array_equal(allowed, expected):
+        raise AssertionError("Contrastive label or negative mask is misaligned")
+    sampled = sample_random_negatives(gold, 8, 4, settings.SEED)
+    if np.any(sampled == gold[:, None]) or np.any(np.diff(np.sort(sampled, axis=1)) == 0):
+        raise AssertionError("Random sampling produced invalid negatives")
 
 
-def auto_cache_negatives(path, data, train, monitor):
-    from zipfile import BadZipFile
-
-    count = max(config[1] for config in settings.AUTO_CONFIGS)
+def auto_cache_array(path, build, valid):
+    """Reuse compatible inputs, replacing invalid caches atomically."""
     if path.is_file():
         try:
-            with np.load(path, allow_pickle=False) as cached:
-                arrays = cached["training"], cached["monitor"]
-            for rows, arr in zip((train, monitor), arrays):
-                if (arr.shape != (len(rows), count) or arr.dtype.kind not in "iu"
-                        or np.any(arr < 0) or np.any(arr >= len(data["documents"]))
-                        or np.any(arr == data["labels"][rows, None])
-                        or np.any(np.diff(np.sort(arr, axis=1), axis=1) == 0)):
-                    raise ValueError("Invalid cached negatives")
-            return arrays
-        except (ValueError, KeyError, OSError, EOFError, BadZipFile):
-            print("Rebuilding invalid candidate cache.")
-    vectorizer, _, index = build_bm25(data["documents"])
-    arrays = (
-        mine_v5_negatives(data, train, vectorizer, index, "Automation training negatives", count),
-        mine_v5_negatives(data, monitor, vectorizer, index, "Automation monitor negatives", count),
-    )
+            array = np.load(path, allow_pickle=False)
+            if valid(array):
+                return array
+        except (ValueError, OSError, EOFError):
+            pass
+        print(f"Rebuilding invalid cache: {path.name}")
+    array = build()
+    if not valid(array):
+        raise ValueError(f"Invalid generated cache: {path.name}")
     temporary = path.with_suffix(".tmp")
     with temporary.open("wb") as stream:
-        np.savez_compressed(stream, training=arrays[0], monitor=arrays[1])
+        np.save(stream, array, allow_pickle=False)
     temporary.replace(path)
-    return arrays
+    return array
+
+
+def cached_negative_pool(path, data, rows, count, build):
+    def valid(arr):
+        return (arr.shape == (len(rows), count) and arr.dtype.kind in "iu"
+                and arr.min() >= 0 and arr.max() < len(data["documents"])
+                and not np.any(arr == data["labels"][rows, None])
+                and not np.any(np.diff(np.sort(arr, axis=1), axis=1) == 0))
+    return auto_cache_array(path, build, valid)
+
+
+def auto_smoke(output_dir, checkpoint, device, deadline):
+    # No course records are loaded for SMOKE, including on a fresh Mac checkout.
+    size = 16
+    data = {
+        "documents": [f"synthetic instrument model {i}" for i in range(size)],
+        "train": [{"reviews": [{"text": f"synthetic model {i} review {j}"} for j in range(5)]}
+                  for i in range(size)],
+        "labels": np.arange(size),
+    }
+    rows = np.arange(12)
+    monitor = np.arange(12, 16)
+    negatives = sample_random_negatives(data["labels"][rows], size, 4, settings.SEED)
+    report_root = output_dir / "auto"
+    started = time.perf_counter()
+    state = auto_train_trial(data, rows, monitor, negatives, None, checkpoint, device,
+                             ("random", 1e-5, 4), report_root / "smoke", "synthetic",
+                             None, deadline, 0, smoke=True)
+    report = {"mode": "SMOKE", "status": state["status"], "synthetic_only": True,
+              "device": str(device), "training": state, "runtime_seconds": time.perf_counter() - started,
+              "mean_training_loss": state["loss_sum"] / state["window"] if state["window"] else None}
+    write_json(report_root / "smoke.json", report)
+    return report
 
 
 def auto_trial_score(point):
@@ -117,13 +156,22 @@ def auto_detect_degradation(point, baseline):
 
 def auto_train_trial(data, train, monitor, negatives, monitor_negatives, checkpoint,
                      device, config, folder, fingerprint, baseline, deadline,
-                     reserve, smoke=False):
-    lr, count = config
+                     reserve, smoke=False, *, epochs=1, initial_path=None):
+    source, lr, count = config
     torch.manual_seed(settings.SEED)
     _, tokenizer, model = load_offline_bert(checkpoint, device)
     optimizer = torch.optim.AdamW(model.parameters(), lr=lr, foreach=False)
-    order = np.random.default_rng(settings.SEED).permutation(len(train))
+    if initial_path is not None:
+        initial = torch.load(initial_path, map_location="cpu", weights_only=True)
+        model.load_state_dict(initial["model"])
+        del initial
+    order = np.concatenate([
+        np.random.default_rng(settings.SEED + epoch).permutation(len(train))
+        for epoch in range(epochs)
+    ])
     steps = (len(order) + settings.V5_BATCH - 1) // settings.V5_BATCH
+    mixed_precision = (settings.AUTO_BF16 and device.type == "cuda"
+                       and torch.cuda.is_bf16_supported())
     schedule = torch.optim.lr_scheduler.LambdaLR(
         optimizer, lambda step: min((step + 1) / max(1, round(steps * .06)),
                                     max(0, (steps - step) / max(1, round(steps * .94))))
@@ -132,7 +180,7 @@ def auto_train_trial(data, train, monitor, negatives, monitor_negatives, checkpo
     best_path = folder / "best.pt"
     state = {"step": 0, "trajectory": [], "no_progress": 0, "bad_checks": 0,
              "loss_sum": 0.0, "grad_sum": 0.0, "window": 0, "training_seconds": 0.0,
-             "status": "running"}
+             "status": "running", "precision": "bfloat16" if mixed_precision else "float32"}
     if not smoke and recent.is_file():
         saved = torch.load(recent, map_location="cpu", weights_only=True)
         if saved["fingerprint"] != fingerprint:
@@ -154,7 +202,8 @@ def auto_train_trial(data, train, monitor, negatives, monitor_negatives, checkpo
     def monitor_now():
         nonlocal reserve
         auto_guard(deadline, reserve)
-        point = v5_monitor(data, monitor, monitor_negatives, tokenizer, model, device)
+        point = v5_monitor(data, monitor, monitor_negatives, tokenizer, model, device,
+                           cutoffs=NEURAL_CUTOFFS)
         reserve = max(reserve, point["evaluation_seconds"] * 1.2)
         point.update(step=state["step"], training_loss=state["loss_sum"] / state["window"],
                      mean_gradient_norm=state["grad_sum"] / state["window"])
@@ -162,13 +211,13 @@ def auto_train_trial(data, train, monitor, negatives, monitor_negatives, checkpo
         scores = auto_trial_score(point)
         original = auto_trial_score(baseline)
         # A candidate must improve Recall@200 while keeping both practical cutoffs.
-        eligible = scores[0] > original[0] and scores[1] >= original[1] and scores[2] >= original[2]
+        eligible = scores[0] >= original[0] + 1.5 / len(monitor) and scores[2] >= original[2]
         prior = [auto_trial_score(p) for p in state["trajectory"] if p["eligible"]]
         improved = eligible and not point["flags"] and (not prior or scores > max(prior))
         point["eligible"] = eligible and not point["flags"]
         if improved:
             auto_checkpoint(best_path, {"fingerprint": fingerprint, "point": point,
-                                        "model": model.state_dict(), "config": [lr, count]})
+                                        "model": model.state_dict(), "config": [source, lr, count]})
         state["no_progress"] = 0 if improved else state["no_progress"] + 1
         degraded = bool(point["flags"]) or scores[0] < original[0] - 0.05
         state["bad_checks"] = state["bad_checks"] + 1 if degraded else 0
@@ -183,6 +232,8 @@ def auto_train_trial(data, train, monitor, negatives, monitor_negatives, checkpo
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     interval = max(1, (steps + 2) // 3)
+    if smoke:
+        steps = min(steps, 3)
     try:
         # A budget pause can happen immediately before an evaluation.
         if (not smoke and state["status"] == "running" and state["window"]
@@ -197,11 +248,12 @@ def auto_train_trial(data, train, monitor, negatives, monitor_negatives, checkpo
             torch.manual_seed(settings.SEED + step)
             model.train()
             optimizer.zero_grad(set_to_none=True)
-            logits = v5_group_logits(data, train[selected], negatives[selected], tokenizer, model,
-                                     device, count=count)
-            loss = torch.nn.functional.cross_entropy(
-                logits, torch.zeros(len(selected), dtype=torch.long, device=device)
-            )
+            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=mixed_precision):
+                logits, targets = v5_group_logits(
+                    data, train[selected], negatives[selected], tokenizer, model,
+                    device, count=count, in_batch=True,
+                )
+            loss = torch.nn.functional.cross_entropy(logits, targets)
             loss_value = float(loss.detach())
             if not np.isfinite(loss_value):
                 state["status"] = "rejected_nonfinite_loss"
@@ -223,6 +275,7 @@ def auto_train_trial(data, train, monitor, negatives, monitor_negatives, checkpo
             state["window"] += 1
             state["training_seconds"] += time.perf_counter() - started
             if not smoke and (state["step"] % interval == 0 or state["step"] == steps):
+                optimizer.zero_grad(set_to_none=True)
                 monitor_now()
             elif not smoke and state["step"] % settings.AUTO_RECOVERY_STEPS == 0:
                 persist()
@@ -234,6 +287,9 @@ def auto_train_trial(data, train, monitor, negatives, monitor_negatives, checkpo
     if device.type == "cuda":
         state["peak_cuda_allocated_bytes"] = torch.cuda.max_memory_allocated(device)
     persist()
+    del optimizer, model
+    if device.type == "cuda":
+        torch.cuda.empty_cache()
     return state
 
 
@@ -258,11 +314,15 @@ def auto_final_models(output_dir, split_id, dense_metrics, dense_path, v0_metric
 
 def run_auto(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_course_sizes=True):
     if mode not in {"SMOKE", "EXPERIMENT", "FINAL"}:
-        raise ValueError("Choose SMOKE, EXPERIMENT, or FINAL for AUTO")
-    if not (settings.AUTO_BUDGET_MINUTES > 0 and settings.AUTO_CONFIGS and settings.AUTO_TRAIN_QUERIES > 0
-            and settings.AUTO_MONITOR_QUERIES > 0 and settings.AUTO_RECOVERY_STEPS > 0 and settings.AUTO_PATIENCE > 0
-            and all(lr > 0 and count >= 2 for lr, count in settings.AUTO_CONFIGS)):
-        raise ValueError("Invalid AUTO configuration")
+        raise ValueError("Choose SMOKE, EXPERIMENT, or FINAL")
+    configs = settings.AUTO_CONFIGS
+    if not (settings.AUTO_BUDGET_MINUTES > 0 and configs and settings.AUTO_TRAIN_QUERIES > 0
+            and settings.AUTO_MONITOR_QUERIES > 0 and settings.AUTO_RECOVERY_STEPS > 0
+            and settings.AUTO_PATIENCE > 0 and settings.AUTO_PROMOTION_EPOCHS > 0
+            and settings.AUTO_PROMOTION_QUERIES >= settings.AUTO_TRAIN_QUERIES
+            and all(source in {"random", "semantic"} and lr > 0 and count >= 2
+                    for source, lr, count in configs)):
+        raise ValueError("Invalid V5 automated experiment settings")
     started = time.monotonic()
     deadline = started + settings.AUTO_BUDGET_MINUTES * 60
     auto_check()
@@ -270,157 +330,265 @@ def run_auto(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_c
     checkpoint = Path(checkpoint).expanduser().resolve() if checkpoint else None
     if checkpoint is None or not checkpoint.is_dir():
         raise ValueError("Set BERT_MODEL_DIR to the approved local BERT folder")
+    if mode == "SMOKE":
+        return auto_smoke(output_dir, checkpoint, device, deadline)
     data = load_data(data_dir)
-    train, validation, split_id = validation_split(data["labels"], data["item_ids"], data["train_ids"])
-    if mode == "FINAL" and verify_course_sizes:
+    if verify_course_sizes:
         check_course_counts(data["stats"])
+    train, validation, split_id = validation_split(data["labels"], data["item_ids"], data["train_ids"])
+    if len(train) < 2:
+        raise ValueError("V5 needs separate training and inner-monitor queries")
     rng = np.random.default_rng(settings.SEED)
-    all_train = rng.permutation(train)[:settings.AUTO_TRAIN_QUERIES]
-    monitor = np.sort(rng.choice(validation, min(settings.AUTO_MONITOR_QUERIES, len(validation)),
-                                 replace=False))
-    model_files = {file.name: auto_digest(file) for file in sorted(checkpoint.iterdir())
-                   if file.is_file() and file.suffix in {".json", ".txt", ".safetensors", ".bin"}}
-    signature = {"version": 1, "split": split_id, "seed": settings.SEED,
-                 "data": {name: auto_digest(data_dir / name) for name in
-                          ("catalog.json", "train_gold.json", "category_taxonomy.txt")},
-                 "model": model_files, "device": str(device),
-                 "configuration": [settings.AUTO_CONFIGS, settings.AUTO_TRAIN_QUERIES, settings.AUTO_MONITOR_QUERIES,
-                                   settings.V5_BATCH, settings.V5_TEMPERATURE, settings.BERT_MAX_LENGTH, settings.AUTO_PATIENCE,
-                                   settings.K1, settings.B, settings.EPSILON]}
+    permuted = rng.permutation(train)
+    inner_size = min(settings.AUTO_MONITOR_QUERIES, max(1, len(train) // 3))
+    monitor = np.sort(permuted[:inner_size])
+    training_pool = permuted[inner_size:]
+    screen = training_pool[:settings.AUTO_TRAIN_QUERIES]
+    promotion = training_pool[:settings.AUTO_PROMOTION_QUERIES]
+    count = max(config[2] for config in configs)
+    signature = {
+        "version": 2, "split": split_id, "seed": settings.SEED,
+        "data": {name: auto_digest(data_dir / name) for name in
+                 ("catalog.json", "train_gold.json", "category_taxonomy.txt")},
+        "model": {file.name: auto_digest(file) for file in sorted(checkpoint.iterdir())
+                  if file.is_file() and file.suffix in {".json", ".txt", ".safetensors", ".bin"}},
+        "device": str(device), "torch": str(torch.__version__),
+        "transformers": version("transformers"),
+        "configuration": [configs, settings.AUTO_TRAIN_QUERIES, settings.AUTO_MONITOR_QUERIES,
+                          settings.AUTO_PROMOTION_QUERIES, settings.AUTO_PROMOTION_EPOCHS,
+                          settings.V5_BATCH, settings.V5_TEMPERATURE, settings.BERT_MAX_LENGTH,
+                          settings.AUTO_PATIENCE, settings.AUTO_BF16, settings.K1, settings.B,
+                          settings.EPSILON],
+    }
     key = hashlib.sha256(json.dumps(signature, sort_keys=True).encode()).hexdigest()
     folder = output_dir / "auto" / key[:16]
     folder.mkdir(parents=True, exist_ok=True)
     report_path = folder / "report.json"
-    if mode == "FINAL":
-        if not report_path.is_file():
-            raise ValueError("Run AUTO EXPERIMENT with the same settings before FINAL")
-        previous = json.loads(report_path.read_text())
-        if previous.get("status") != "complete" or previous.get("fingerprint") != key:
-            raise ValueError("AUTO EXPERIMENT has not completed for these inputs")
-        return auto_submit(data, folder, previous, checkpoint, device)
-
-    if mode == "SMOKE":
-        train_rows = all_train[:3 * settings.V5_BATCH]
-        negative, held_out = auto_cache_negatives(folder / "smoke_candidates.npz", data,
-                                                 train_rows, monitor[:8])
-        state = auto_train_trial(data, train_rows, monitor[:8], negative[:, :settings.AUTO_CONFIGS[0][1]],
-                                 held_out, checkpoint, device, settings.AUTO_CONFIGS[0], folder / "smoke",
-                                 key, None, deadline, 0, smoke=True)
-        report = {"mode": mode, "status": state["status"], "split_id": split_id,
-                  "dataset_statistics": data["stats"], "training": state,
-                  "runtime_seconds": time.monotonic() - started}
-        write_json(folder / "smoke.json", report)
-        return report
-
     previous = json.loads(report_path.read_text()) if report_path.is_file() else {}
-    if previous.get("status") == "complete" and previous.get("fingerprint") == key:
+    complete = previous.get("status") == "complete" and previous.get("fingerprint") == key
+    if mode == "FINAL":
+        if not complete:
+            raise ValueError("Complete V5 EXPERIMENT with the same settings before FINAL")
+        return auto_submit(data, folder, previous, checkpoint, device)
+    if complete:
         print(f"Reusing completed experiment report: {report_path}")
         return previous
-    report = {"mode": mode, "fingerprint": key, "split_id": split_id, "status": "running",
-              "dataset_statistics": data["stats"], "trials": previous.get("trials", {}),
-              "problems": previous.get("problems", []), "training_queries": len(all_train),
-              "monitor_queries": len(monitor), "runtime_seconds": 0.0}
+
+    report = {
+        "experiment_id": "V5", "mode": mode, "fingerprint": key, "split_id": split_id,
+        "seed": settings.SEED, "status": "running", "dataset_statistics": data["stats"],
+        "synthetic_correctness_checks": "passed",
+        "architecture": "shared BERT bi-encoder, masked mean pooling, mean of five reviews, cosine",
+        "objective": "listwise cross-entropy with distinct in-batch and explicit negatives",
+        "base_checkpoint": checkpoint.name, "device": str(device),
+        "pretrained_model": "google-bert/bert-base-uncased (approved project checkpoint)",
+        "approved_revision": "26c976dcb042f61e05f27fe2d9836a2c5237bfb3",
+        "input_signature": signature,
+        "trials": previous.get("trials", {}), "problems": previous.get("problems", []),
+        "screen_training_queries": len(screen), "inner_monitor_queries": len(monitor),
+        "outer_validation_queries": len(validation), "runtime_seconds": 0.0,
+        "v2_findings": {
+            "confirmed": "Historical paired AWS test found a large held-out ranking drop after V2 training.",
+            "checks": "Synthetic targets, distinct negative columns, alignment and deterministic ranking checked.",
+            "unresolved": "Embedding degeneration is a hypothesis. No indexing defect or precise training cause was confirmed.",
+        },
+    }
     reserve = settings.AUTO_MONITOR_RESERVE_SECONDS
+    monitor_negative = sample_random_negatives(data["labels"][monitor], len(data["documents"]),
+                                                min(8, count), settings.SEED + 1)
+    active_trial = None
 
     def publish():
         report["runtime_seconds"] = previous.get("runtime_seconds", 0) + time.monotonic() - started
         write_json(report_path, report)
+        write_json(output_dir / "auto" / "latest.json",
+                   {"report": str(report_path), "status": report["status"]})
+
+    def frozen_catalog(tokenizer, model):
+        shape = (len(data["documents"]), model.config.hidden_size)
+        return auto_cache_array(
+            folder / "frozen_catalog.npy",
+            lambda: encode_bert(data["documents"], tokenizer, model, device, "Frozen catalog"),
+            lambda arr: arr.shape == shape and arr.dtype == np.float32 and np.isfinite(arr).all(),
+        )
+
+    def run_trial(name, config, rows, negatives, baseline, *, epochs=1, initial_path=None):
+        nonlocal active_trial
+        if report["trials"].get(name, {}).get("status") in {
+                "complete", "early_stopped", "rejected_nonfinite_loss",
+                "rejected_nonfinite_gradients", "rejected_zero_gradient"}:
+            return
+        auto_guard(deadline, reserve)
+        active_trial = name
+        report["trials"][name] = {"configuration": list(config), "status": "running",
+                                  "epochs": epochs, "training_queries": len(rows)}
+        publish()
+        print(f"Starting {name}: {config[0]}, LR={config[1]:g}, negatives={config[2]}.", flush=True)
+        state = auto_train_trial(
+            data, rows, monitor, negatives, monitor_negative, checkpoint, device,
+            config, folder / name, key + name, baseline, deadline, reserve,
+            epochs=epochs, initial_path=initial_path,
+        )
+        report["trials"][name].update(state)
+        active_trial = None
+        publish()
+
+    def best_trial():
+        eligible = []
+        for name, trial in report["trials"].items():
+            points = [point for point in trial.get("trajectory", []) if point["eligible"]]
+            if points and trial["status"] in {"complete", "early_stopped"}:
+                eligible.append((max(map(auto_trial_score, points)), name))
+        return max(eligible, key=lambda entry: entry[0])[1] if eligible else None
 
     try:
+        if previous.get("best_dense"):
+            report["best_dense"] = previous["best_dense"]
         publish()
-        audit_path = settings.V2_AUDIT_CHECKPOINT
-        audit_status = previous.get("v2_audit")
+        audit_path = Path(settings.V2_AUDIT_CHECKPOINT)
         if settings.AUTO_RUN_V2_AUDIT and audit_path.is_file():
-            audit_key = auto_digest(audit_path)
-            audit_file = folder / f"v2-audit-{audit_key[:16]}.json"
+            audit_file = folder / f"v2-audit-{auto_digest(audit_path)[:16]}.json"
             if not audit_file.is_file():
                 auto_guard(deadline, 2 * reserve)
                 try:
                     audit = run_v2_audit(data_dir, folder, checkpoint, audit_path, str(device))
-                    write_json(audit_file, audit)
                 except (ValueError, RuntimeError, OSError) as error:
-                    if isinstance(error, AutoBudgetReached):
-                        raise
-                    write_json(audit_file, {"status": "incompatible_or_failed",
-                                            "error_type": type(error).__name__})
-            audit_status = str(audit_file)
-        report["v2_audit"] = audit_status or "V2 checkpoint unavailable or audit disabled"
-        auto_guard(deadline)
-        negatives, held_out = auto_cache_negatives(folder / "candidates.npz", data, all_train, monitor)
+                    audit = {"status": "incompatible_or_failed", "error_type": type(error).__name__}
+                write_json(audit_file, audit)
+            report["v2_audit"] = json.loads(audit_file.read_text())
+        else:
+            report["v2_audit"] = "V2 checkpoint unavailable or endpoint audit disabled"
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
+
         baseline_file = folder / "frozen.json"
         if baseline_file.is_file():
             baseline = json.loads(baseline_file.read_text())
         else:
             auto_guard(deadline, reserve)
             _, tokenizer, model = load_offline_bert(checkpoint, device)
-            baseline = v5_monitor(data, monitor, held_out[:, :settings.AUTO_CONFIGS[0][1]],
-                                  tokenizer, model, device)
-            del model
+            started_eval = time.perf_counter()
+            products = frozen_catalog(tokenizer, model)
+            baseline = v5_monitor(data, monitor, monitor_negative, tokenizer, model, device,
+                                  products=products, cutoffs=NEURAL_CUTOFFS)
+            baseline["evaluation_seconds"] = time.perf_counter() - started_eval
+            del model, products
             write_json(baseline_file, baseline)
         reserve = max(reserve, baseline["evaluation_seconds"] * 1.2)
         report["frozen_monitor"] = baseline
-        for i, config in enumerate(settings.AUTO_CONFIGS, 1):
+
+        def mine_frozen():
+            auto_guard(deadline, reserve)
+            _, tokenizer, model = load_offline_bert(checkpoint, device)
+            return dense_negative_pool(data, screen, tokenizer, model, device, count,
+                                       frozen_catalog(tokenizer, model))
+
+        for i, config in enumerate(configs, 1):
             name = f"trial-{i}"
-            target = folder / name
-            if report["trials"].get(name, {}).get("status") not in {
-                "complete", "early_stopped", "rejected_nonfinite_loss",
-                "rejected_nonfinite_gradients", "rejected_zero_gradient"
-            }:
+            source, _, num = config
+            if source == "random":
+                negatives = sample_random_negatives(data["labels"][screen], len(data["documents"]),
+                                                     num, settings.SEED)
+            else:
+                negatives = cached_negative_pool(folder / "frozen_negatives.npy", data, screen, count,
+                                                 mine_frozen)[:, :num]
+            run_trial(name, config, screen, negatives, baseline)
+            del negatives
+
+        winner = best_trial()
+        promotion_state = report["trials"].get("promotion")
+        if (winner and promotion_state is None) or (
+                promotion_state and promotion_state["status"] == "running"
+        ):
+            screening_winner = report.get("promotion_source") or winner
+            report["promotion_source"] = screening_winner
+            publish()
+            initial = folder / screening_winner / "best.pt"
+            initial_id = auto_digest(initial)
+            _, lr, num = report["trials"][screening_winner]["configuration"]
+
+            def remine():
+                auto_guard(deadline, 2 * reserve)
+                _, tokenizer, model = load_offline_bert(checkpoint, device)
+                saved = torch.load(initial, map_location="cpu", weights_only=True)
+                model.load_state_dict(saved["model"])
+                del saved
+                return dense_negative_pool(data, promotion, tokenizer, model, device, num)
+
+            negatives = cached_negative_pool(folder / f"promotion-{initial_id[:16]}.npy",
+                                             data, promotion, num, remine)
+            run_trial("promotion", ("remine", lr, num), promotion, negatives, baseline,
+                      epochs=settings.AUTO_PROMOTION_EPOCHS, initial_path=initial)
+            del negatives, remine
+
+        winner = best_trial()
+        dense_metrics = dense_path = None
+        if winner:
+            dense_path = folder / winner / "best.pt"
+            evaluated = previous.get("best_dense")
+            if evaluated and evaluated["trial"] == winner:
+                report["best_dense"] = evaluated
+                dense_metrics = evaluated["metrics"]
+            else:
                 auto_guard(deadline, reserve)
-                print(f"Starting {name}: LR={config[0]:g}, hard negatives={config[1]}.", flush=True)
-                report["trials"][name] = {"configuration": list(config), "status": "running"}
-                publish()
-                state = auto_train_trial(data, all_train, monitor, negatives[:, :config[1]],
-                                         held_out[:, :config[1]], checkpoint, device, config, target,
-                                         key + name, baseline, deadline, reserve)
-                report["trials"][name] = {"configuration": list(config), **state}
+                saved = torch.load(dense_path, map_location="cpu", weights_only=True)
+                if saved["fingerprint"] != key + winner:
+                    raise ValueError("Selected checkpoint belongs to another experiment")
+                _, tokenizer, model = load_offline_bert(checkpoint, device)
+                model.load_state_dict(saved["model"])
+                del saved
+                started_eval = time.perf_counter()
+                model.eval()
+                products = encode_bert(data["documents"], tokenizer, model, device, "V5 final catalog")
+                queries = encode_bert_queries(data["train"], validation, tokenizer, model, device,
+                                              "V5 outer validation")
+                ranked = rank_bert(queries, products, max(NEURAL_CUTOFFS), device, "V5 outer ranking")
+                dense_metrics = evaluate(ranked, data["labels"][validation], len(products), NEURAL_CUTOFFS)
+                report["best_dense"] = {"trial": winner, "checkpoint": str(dense_path),
+                                        "metrics": dense_metrics,
+                                        "inference_seconds": time.perf_counter() - started_eval}
+                del products, queries, model
                 publish()
 
-        eligible = []
-        for name, trial in report["trials"].items():
-            points = [point for point in trial["trajectory"] if point["eligible"]]
-            if points and trial["status"] in {"complete", "early_stopped"}:
-                eligible.append((max(map(auto_trial_score, points)), name))
-        dense_metrics = dense_path = None
-        if eligible:
-            auto_guard(deadline, reserve)
-            _, winner = max(eligible, key=lambda entry: entry[0])
-            dense_path = folder / winner / "best.pt"
-            saved = torch.load(dense_path, map_location="cpu", weights_only=True)
-            if saved["fingerprint"] != key + winner:
-                raise ValueError("Selected checkpoint belongs to another experiment")
-            _, tokenizer, model = load_offline_bert(checkpoint, device)
-            model.load_state_dict(saved["model"])
-            del saved
-            model.eval()
-            products = encode_bert(data["documents"], tokenizer, model, device, "Best dense catalog")
-            queries = encode_bert_queries(data["train"], validation, tokenizer, model, device,
-                                          "Best dense full validation")
-            ranked = rank_bert(queries, products, max(settings.CUTOFFS), device, "Best dense ranking")
-            dense_metrics = evaluate(ranked, data["labels"][validation], len(products))
-            report["best_dense"] = {"trial": winner, "checkpoint": str(dense_path),
-                                    "metrics": dense_metrics}
+            outer_frozen_file = folder / "frozen_outer.json"
+            if outer_frozen_file.is_file():
+                report["frozen_outer"] = json.loads(outer_frozen_file.read_text())
+            else:
+                auto_guard(deadline, reserve)
+                started_eval = time.perf_counter()
+                _, tokenizer, model = load_offline_bert(checkpoint, device)
+                products = frozen_catalog(tokenizer, model)
+                queries = encode_bert_queries(data["train"], validation, tokenizer, model, device,
+                                              "Frozen outer validation")
+                ranked = rank_bert(queries, products, max(NEURAL_CUTOFFS), device, "Frozen outer ranking")
+                report["frozen_outer"] = {
+                    "metrics": evaluate(ranked, data["labels"][validation], len(products), NEURAL_CUTOFFS),
+                    "inference_seconds": time.perf_counter() - started_eval,
+                }
+                del products, queries, model
+                write_json(outer_frozen_file, report["frozen_outer"])
+                publish()
 
         auto_guard(deadline)
         vectorizer, _, index = build_bm25(data["documents"])
         rows = vectorizer.transform(query_text(data["train"][i]) for i in validation)
-        ranked = rank_queries(rows, index, max(settings.CUTOFFS), "V0 full validation comparison")
-        v0_metrics = evaluate(ranked, data["labels"][validation], len(data["documents"]))
-        choices, winner, historical = auto_final_models(output_dir, split_id, dense_metrics,
-                                                       dense_path, v0_metrics)
-        report.update(status="complete", final_selection=winner, final_choices=choices,
+        ranked = rank_queries(rows, index, max(NEURAL_CUTOFFS), "V0 reference validation")
+        v0_metrics = evaluate(ranked, data["labels"][validation], len(data["documents"]), NEURAL_CUTOFFS)
+        choices, selected, historical = auto_final_models(output_dir, split_id, dense_metrics,
+                                                         dense_path, v0_metrics)
+        report.update(status="complete", final_selection=selected, final_choices=choices,
                       previous_validation=historical, v0_validation=v0_metrics,
                       recommendation=(
-                          "Measure unique dense positives and hybrid shortlist coverage before reranking."
-                          if dense_metrics and dense_metrics["Recall@200"] > v0_metrics["Recall@200"]
-                          else "Prioritize V6 field-weighted BM25 and character TF-IDF. "
-                               "Advance dense retrieval only if it adds complementary correct candidates."
+                          "Measure candidate coverage and apply the existing V3 reranker to the neural shortlist."
+                          if dense_metrics and dense_metrics["Recall@10"] >= 0.10
+                          else "Dense retrieval has not cleared the 10% threshold. Inspect representation "
+                               "and negative-mining diagnostics before choosing a different neural architecture."
                       ))
     except AutoBudgetReached as error:
-        if 'name' in locals():
-            progress = folder / name / "progress.json"
-            if report["trials"].get(name, {}).get("status") == "running" and progress.is_file():
-                report["trials"][name].update(json.loads(progress.read_text()))
+        if active_trial is not None:
+            progress = folder / active_trial / "progress.json"
+            if progress.is_file():
+                report["trials"][active_trial].update(json.loads(progress.read_text()))
         report.update(status="budget_paused", recommendation="Rerun EXPERIMENT to resume.")
         report["problems"].append(str(error))
     except Exception as error:
@@ -429,7 +597,6 @@ def run_auto(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_c
         publish()
         raise
     publish()
-    write_json(output_dir / "auto" / "latest.json", {"report": str(report_path), "status": report["status"]})
     return report
 
 

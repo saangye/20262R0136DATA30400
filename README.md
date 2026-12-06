@@ -121,7 +121,7 @@ Keep `artifacts/V3/training.pt` on persistent storage. Runs with matching
 settings can resume from it. A full run after validation reuses the trained
 model and recomputes validation and test rankings.
 
-## Retrieval audits and V5 hard-negative bi-encoder
+## Retrieval audits and historical V5-BM25 comparison
 
 - On the Mac, select `EXPERIMENT = "BM25-audit"` and run the notebook with
   `esci-env`. This requires SQLite FTS5. It compares the historical FTS5
@@ -131,14 +131,14 @@ model and recomputes validation and test rankings.
   BERT directory. Select `EXPERIMENT = "V2-audit"`, set `BERT_DEVICE = "cuda"`,
   and set `V2_AUDIT_CHECKPOINT` to the completed original V2 checkpoint.
   The paired audit performs inference and writes `artifacts/diagnostics/v2.json`.
-- Set `EXPERIMENT = "V5"`, `BERT_DEVICE = "cuda"`, and
+- Set `EXPERIMENT = "V5-BM25"`, `BERT_DEVICE = "cuda"`, and
   `RUN_MODE = "smoke"`. Use **Restart Kernel → Run All**.
   Then use `"controlled"` to train on 512 queries and compare checkpoints
   on 256 held-out queries, searching the full catalog each time. Use
   `"validation"` for all 16,000 training and 4,000 validation queries
   after evaluating the controlled results.
 
-V5 saves its metrics trajectory and best trained weights by mode under
+V5-BM25 saves its metrics trajectory and best trained weights by mode under
 `artifacts/V5/`. It starts fresh at the approved base encoder on every
 run and evaluates checkpoints by Recall@200, then Recall@10. Save or rename
 the mode folder before repeating a run you want to keep. V5 does not start
@@ -152,33 +152,46 @@ after training, with fewer distinct products ranked first. The code audit
 did not identify a target-index or pooling defect. V2 did not save a
 batch-level loss trajectory, and the cause of the degradation remains open.
 
-## Automated SageMaker workflow
+## V5 supervised neural retrieval on SageMaker
 
-Open the notebook under `/home/ec2-user/SageMaker/` using the CUDA-enabled
-kernel. Keep the supplied data and pinned checkpoint in their documented
-locations. With `EXPERIMENT = "AUTO"` and `BERT_DEVICE = "cuda"`, select one
-of these modes and run all cells:
+Under `/home/ec2-user/SageMaker/`, sync the notebook and `pipelines/`.
+Select a CUDA-enabled kernel and keep the approved, pinned base BERT
+checkpoint available. Set `EXPERIMENT = "V5"` and `BERT_DEVICE = "cuda"`.
 
-| Mode | Purpose |
+| Run mode | Purpose |
 | --- | --- |
-| `SMOKE` | Check ranking invariants, dataset structure, BM25 hard-negative mining, and up to three gradient updates. |
-| `EXPERIMENT` | Run the optional V2 endpoint audit and a bounded three-trial V5 comparison. Evaluate intermediate checkpoints against the full catalog and verify the best eligible dense candidate on the shared full validation fold. |
-| `FINAL` | Generate one Kaggle-format CSV with the selected validation winner. No training or upload. |
+| `SMOKE` | Test ranking, duplicate-positive masking, and gradient updates using synthetic data and the local checkpoint. Also works on Mac with `BERT_DEVICE = "mps"`. |
+| `EXPERIMENT` | Compare a bounded set of random and dense-mined negative strategies, then promote an eligible candidate for iterative dense mining and longer training. |
+| `FINAL` | Generate one Kaggle CSV from the selected model. Dense retrieval uses the entire catalog. There is no automatic upload. |
 
-`AUTO_BUDGET_MINUTES` defaults to 60 per experiment session. The budget is
-cooperative and checked between batches and before full-catalog evaluation.
-When the report says `budget_paused`, rerun `EXPERIMENT` with the same inputs
-to resume. You can change the time budget without invalidating recovery.
-The budget does not stop the SageMaker instance. FINAL is explicitly
-requested and can take substantially longer if V3 wins.
+The screening runs compare **8 random**, **8 frozen-BERT semantic**, and
+**16 frozen-BERT semantic negatives** per query, all with distinct in-batch
+negatives. The promotion phase mines negatives once with the best screening
+checkpoint and continues from it. The default limit is 2,048 screening
+queries, a 512-query inner holdout from the training fold, and up to two
+promotion epochs on 8,192 training queries. Every retrieval evaluation
+searches the full catalog, and the selected dense checkpoint is evaluated
+on the separate 4,000-query outer fold. The final method is selected by
+outer Recall@10 against V0 and any available validated V3 fallback.
+V5 training, mining, and inference do not use BM25. BM25 is scored
+separately as the V0 reference and remains available as a fallback.
 
-The latest report path is stored in `artifacts/auto/latest.json`. Each
-session folder stores periodic recovery checkpoints, selected weights,
-aggregate results, and reusable candidate caches. The session fingerprint
-includes file contents, training settings, validation split, and device.
-Using a different configuration creates a different session folder.
-The best dense checkpoint must improve monitor Recall@200 over frozen
-BERT while preserving Recall@50 and Recall@100. FINAL compares that model
-on full-fold Recall@10 with V0 and an available, recorded V3 run. If a
-V3 result is on another machine, copy its registry entry and V3 checkpoint
-into the existing artifact layout to make it eligible.
+Set `AUTO_BUDGET_MINUTES` to fit your remaining allocation. The default is
+240 **wall-clock minutes per run**, not a prediction or an AWS billing
+limit. The code checks between batches and before longer passes. A pass
+already running can finish past its estimate. The notebook cannot stop
+the SageMaker instance. When the report says `budget_paused`, rerun
+with the same experiment settings to resume. Changing only the time
+budget does not invalidate recovery.
+
+`artifacts/auto/latest.json` points to the consolidated report. Each
+compatible session persists cached frozen catalog vectors, negative IDs,
+aggregate metrics and checkpoint files. The fingerprint incorporates
+input files, the pinned checkpoint files, device, relevant dependency
+versions, split and model settings. The neural workflow uses a new
+fingerprint namespace. Historical files remain available. No raw review
+output is saved in the report or sent to an external service.
+
+Review the report before choosing `FINAL`. If the original V3 result is
+stored on another machine, copy its registry entry and V3 checkpoint into
+the existing artifact layout to make it an eligible fallback.
