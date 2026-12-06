@@ -7,7 +7,7 @@ primary evaluation metric is Recall@10.
 
 Open `2022320108_bda_final_project.ipynb` from the repository root and use
 **Restart Kernel → Run All**. Use the existing `esci-env` Conda kernel on
-macOS or the CUDA-enabled kernel on SageMaker. The notebook remains the
+local or the CUDA-enabled kernel on SageMaker. The notebook remains the
 single execution interface and defines the settings, experiment selection,
 results table, plots, and shareable summaries.
 
@@ -16,7 +16,7 @@ results table, plots, and shareable summaries.
 | `pipelines/common.py` | Data loading, split, ranking metrics, submission validation, and result files |
 | `pipelines/bm25.py` | V0 and the BM25 index used by later stages |
 | `pipelines/bert.py`, `pipelines/training.py` | Shared BERT encoding, dense ranking, diagnostics, and the V2/V3 training loop |
-| `pipelines/v1.py`, `pipelines/v2.py`, `pipelines/v3.py`, `pipelines/v5.py` | Individual experiment implementations |
+| `pipelines/v1.py`, `pipelines/v2.py`, `pipelines/v3.py`, `pipelines/v5.py`, `pipelines/v51.py` | Individual experiment implementations |
 | `pipelines/audits.py`, `pipelines/automation.py` | BM25/V2 audits and bounded V5 experimentation with resumable checkpoints |
 | `artifacts/` | Local model files, checkpoints, summaries, and submissions |
 
@@ -195,3 +195,53 @@ output is saved in the report or sent to an external service.
 Review the report before choosing `FINAL`. If the original V3 result is
 stored on another machine, copy its registry entry and V3 checkpoint into
 the existing artifact layout to make it an eligible fallback.
+
+## Confirmed Recall@10 results
+
+| Version | Validation | Public Kaggle |
+| --- | ---: | ---: |
+| V0 BM25 | 0.12325 | 0.12800 |
+| V1 frozen BERT | 0.01500 | 0.01822 |
+| V3 BM25 + BERT cross-encoder | 0.18150 | Not submitted |
+| V5 supervised BERT | 0.24775 | 0.27092 |
+| V5.1 full-scale BERT | Pending | Pending |
+
+V5's validation Recall@50, @100, @200, and @500 are **0.5065**,
+**0.6385**, **0.7625**, and **0.8925**, respectively. Public Kaggle scores
+and validation scores are recorded separately in the notebook and the
+experiment registry.
+
+## V5.1 single full-scale training run
+
+On SageMaker, sync this notebook and the `pipelines/` directory. Use the
+approved pinned base checkpoint, set `EXPERIMENT = "V5.1"` and
+`BERT_DEVICE = "cuda"`, and run `"SMOKE"` followed by `"EXPERIMENT"`.
+Set `V51_BUDGET_MINUTES` to match your available allocation. A budget
+pause is resumable with the same configuration. Keep the project and
+artifacts under `/home/ec2-user/SageMaker/`.
+
+V5.1 uses all 16,000 training queries, eight distinct random negatives
+per query, and the V5 in-batch ranking loss. It keeps the V5 encoder,
+pooling, review aggregation, AdamW optimizer, clipping and scheduler.
+The peak learning rate is `2e-5` and the schedule spans a maximum of
+three epochs. It validates on the existing 4,000 queries against all
+50,000 products after each epoch. There are no screening trials or BM25
+stages in V5.1.
+
+Train at least two epochs unless a non-finite loss or gradient, zero
+gradient, or clear embedding collapse calls for stopping. A collapse flag
+requires Recall@200 below 0.02 plus either at least half of queries sharing
+one top-ranked product or nearly identical query or product embeddings.
+Start epoch three only if epoch two meets either rule:
+
+- Recall@10 gains at least 0.005 and neither Recall@200 nor Recall@500
+  falls by more than 0.005.
+- At least one of Recall@200 and Recall@500 gains 0.01, neither falls by
+  more than 0.005, and Recall@10 falls by at most 0.0025.
+
+All thresholds are absolute recall fractions. Select the best checkpoint
+by Recall@10, then Recall@200, then Recall@500. The report at the path in
+`artifacts/V5.1/latest.json` contains the results and decision. After a
+completed run, switch only to `"FINAL"` to generate the Kaggle CSV with
+the selected V5.1 checkpoint. That mode performs test inference without
+training or validation and leaves the Kaggle score blank until recorded.

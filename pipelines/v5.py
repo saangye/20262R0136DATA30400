@@ -92,6 +92,38 @@ def v5_group_logits(data, rows, negative_items, tokenizer, model, device, count=
     return (queries[:, None, :] * products).sum(-1) / settings.V5_TEMPERATURE
 
 
+def v5_optimizer(model, learning_rate, steps):
+    """Match the successful automated V5 trial's AdamW and linear schedule."""
+    optimizer = torch.optim.AdamW(model.parameters(), lr=learning_rate, foreach=False)
+    schedule = torch.optim.lr_scheduler.LambdaLR(
+        optimizer, lambda step: min((step + 1) / max(1, round(steps * .06)),
+                                    max(0, (steps - step) / max(1, round(steps * .94))))
+    )
+    return optimizer, schedule
+
+
+def v5_update(data, rows, negatives, tokenizer, model, device, optimizer, schedule,
+              *, use_bf16):
+    model.train()
+    optimizer.zero_grad(set_to_none=True)
+    with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=use_bf16):
+        logits, targets = v5_group_logits(data, rows, negatives, tokenizer, model,
+                                         device, count=negatives.shape[1], in_batch=True)
+    loss = torch.nn.functional.cross_entropy(logits, targets)
+    value = float(loss.detach())
+    if not np.isfinite(value):
+        return None, None, "nonfinite_loss"
+    loss.backward()
+    norm = float(torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0))
+    if not np.isfinite(norm):
+        return value, None, "nonfinite_gradients"
+    if norm == 0:
+        return value, norm, "zero_gradient"
+    optimizer.step()
+    schedule.step()
+    return value, norm, None
+
+
 def v5_monitor(data, rows, negatives, tokenizer, model, device, *, products=None,
                cutoffs=None):
     start = time.perf_counter()

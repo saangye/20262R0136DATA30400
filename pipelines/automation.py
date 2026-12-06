@@ -26,7 +26,8 @@ from .common import (
 )
 from .v3 import BertReranker, rerank_v3
 from .v5 import (
-    dense_negative_pool, sample_random_negatives, v5_group_columns, v5_group_logits, v5_monitor,
+    dense_negative_pool, sample_random_negatives, v5_group_columns, v5_monitor,
+    v5_optimizer, v5_update,
 )
 
 
@@ -107,7 +108,8 @@ def cached_negative_pool(path, data, rows, count, build):
     return auto_cache_array(path, build, valid)
 
 
-def auto_smoke(output_dir, checkpoint, device, deadline):
+def auto_smoke(output_dir, checkpoint, device, deadline, *, config=("random", 1e-5, 4),
+               report_root=None):
     # No course records are loaded for SMOKE, including on a fresh Mac checkout.
     size = 16
     data = {
@@ -118,11 +120,11 @@ def auto_smoke(output_dir, checkpoint, device, deadline):
     }
     rows = np.arange(12)
     monitor = np.arange(12, 16)
-    negatives = sample_random_negatives(data["labels"][rows], size, 4, settings.SEED)
-    report_root = output_dir / "auto"
+    negatives = sample_random_negatives(data["labels"][rows], size, config[2], settings.SEED)
+    report_root = output_dir / "auto" if report_root is None else report_root
     started = time.perf_counter()
     state = auto_train_trial(data, rows, monitor, negatives, None, checkpoint, device,
-                             ("random", 1e-5, 4), report_root / "smoke", "synthetic",
+                             config, report_root / "smoke", "synthetic",
                              None, deadline, 0, smoke=True)
     report = {"mode": "SMOKE", "status": state["status"], "synthetic_only": True,
               "device": str(device), "training": state, "runtime_seconds": time.perf_counter() - started,
@@ -160,7 +162,6 @@ def auto_train_trial(data, train, monitor, negatives, monitor_negatives, checkpo
     source, lr, count = config
     torch.manual_seed(settings.SEED)
     _, tokenizer, model = load_offline_bert(checkpoint, device)
-    optimizer = torch.optim.AdamW(model.parameters(), lr=lr, foreach=False)
     if initial_path is not None:
         initial = torch.load(initial_path, map_location="cpu", weights_only=True)
         model.load_state_dict(initial["model"])
@@ -172,10 +173,7 @@ def auto_train_trial(data, train, monitor, negatives, monitor_negatives, checkpo
     steps = (len(order) + settings.V5_BATCH - 1) // settings.V5_BATCH
     mixed_precision = (settings.AUTO_BF16 and device.type == "cuda"
                        and torch.cuda.is_bf16_supported())
-    schedule = torch.optim.lr_scheduler.LambdaLR(
-        optimizer, lambda step: min((step + 1) / max(1, round(steps * .06)),
-                                    max(0, (steps - step) / max(1, round(steps * .94))))
-    )
+    optimizer, schedule = v5_optimizer(model, lr, steps)
     recent = folder / "resume.pt"
     best_path = folder / "best.pt"
     state = {"step": 0, "trajectory": [], "no_progress": 0, "bad_checks": 0,
@@ -246,29 +244,13 @@ def auto_train_trial(data, train, monitor, negatives, monitor_negatives, checkpo
             started = time.perf_counter()
             selected = order[step * settings.V5_BATCH:(step + 1) * settings.V5_BATCH]
             torch.manual_seed(settings.SEED + step)
-            model.train()
-            optimizer.zero_grad(set_to_none=True)
-            with torch.autocast(device_type=device.type, dtype=torch.bfloat16, enabled=mixed_precision):
-                logits, targets = v5_group_logits(
-                    data, train[selected], negatives[selected], tokenizer, model,
-                    device, count=count, in_batch=True,
-                )
-            loss = torch.nn.functional.cross_entropy(logits, targets)
-            loss_value = float(loss.detach())
-            if not np.isfinite(loss_value):
-                state["status"] = "rejected_nonfinite_loss"
+            loss_value, norm_value, issue = v5_update(
+                data, train[selected], negatives[selected], tokenizer, model,
+                device, optimizer, schedule, use_bf16=mixed_precision,
+            )
+            if issue:
+                state["status"] = f"rejected_{issue}"
                 break
-            loss.backward()
-            norm = torch.nn.utils.clip_grad_norm_(model.parameters(), 1.0)
-            norm_value = float(norm)
-            if not np.isfinite(norm_value):
-                state["status"] = "rejected_nonfinite_gradients"
-                break
-            if norm_value == 0:
-                state["status"] = "rejected_zero_gradient"
-                break
-            optimizer.step()
-            schedule.step()
             state["step"] = step + 1
             state["loss_sum"] += loss_value
             state["grad_sum"] += norm_value
