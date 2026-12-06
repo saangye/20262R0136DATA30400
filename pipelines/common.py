@@ -79,7 +79,7 @@ def check_queries(records, filename):
     }
 
 
-def load_data(directory):
+def load_data(directory, *, include_product_fields=False):
     catalog, item_ids = read_records(directory / "catalog.json", "item_id")
     train, train_ids = read_records(directory / "train_gold.json", "query_id")
     test, test_ids = read_records(directory / "test_queries.json", "query_id")
@@ -107,11 +107,14 @@ def load_data(directory):
     lengths = np.zeros(len(catalog), dtype=np.int8)
     missing = Counter({field: 0 for field in settings.FIELDS})
     documents = []
+    product_fields = [] if include_product_fields else None
     for i, record in enumerate(catalog):
         parts = [metadata_text(record.get(field)) for field in settings.FIELDS]
         lengths[i] = sum(bool(part) for part in parts)
         missing.update(field for field, part in zip(settings.FIELDS, parts) if not part)
         documents.append(" ".join(part for part in parts if part))
+        if product_fields is not None:
+            product_fields.append(parts)
     frequency = Counter(labels)
     stats = {
         "catalog_items": len(catalog), "train_queries": len(train), "test_queries": len(test),
@@ -125,12 +128,15 @@ def load_data(directory):
         "unique_labeled_products": len(frequency),
         "products_by_training_query_count": dict(sorted(Counter(frequency.values()).items())),
     }
-    return {
+    data = {
         "item_ids": item_ids, "train_ids": train_ids, "test_ids": test_ids,
         "train": train, "test": test, "labels": np.asarray(labels),
         "categories": categories, "documents": documents, "metadata_fields": lengths,
         "stats": stats,
     }
+    if product_fields is not None:
+        data["product_fields"] = product_fields
+    return data
 
 
 def query_text(record):

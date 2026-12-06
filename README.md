@@ -298,3 +298,47 @@ rankings. The run directory contains the best reranker checkpoint,
 training recovery checkpoint, and reusable row blocks of relevance
 scores. Keep these on persistent SageMaker storage, and back up the
 selected models and reports before AWS access expires December 19.
+
+## V6.2 Balanced-384
+
+V6.2 freezes the V5.1 retriever and uses the approved BERT-base checkpoint to
+initialize a fresh cross-encoder. The audit and the model share the same
+384-token allocator. It reserves the three BERT pair tokens and four review
+separators, starts with a 60/40 review-to-product content budget, and
+redistributes unused space. Reviews receive equal quotas where their lengths
+allow. Product fields are kept in priority order of title, features,
+description, and store. Batches use dynamic padding.
+
+1. In the notebook, select `EXPERIMENT = "V6.2"` and `RUN_MODE = "SMOKE"`.
+   Restart Kernel and Run All to run the synthetic check with the local
+   checkpoint.
+2. On SageMaker, keep `V6_RETRIEVER` pointed at the V5.1 checkpoint and
+   `V62_V61_REPORT` pointed at the V6.1 report or its `latest.json`. Switch to
+   `RUN_MODE = "EXPERIMENT"` and Restart Kernel and Run All. Keep
+   `BERT_DEVICE = "auto"` to select CUDA when available. The run benchmarks
+   training and scoring, uses BF16 on supported CUDA devices, and can reduce
+   the physical batch while preserving the effective training batch through
+   gradient accumulation. It trains for two epochs on 16,000 queries with
+   eight V6.1 rank-band hard negatives per query and the existing listwise
+   loss and AdamW schedule at a peak learning rate of `2e-5`.
+3. Review `artifacts/V6.2/<run>/report.json`. Each epoch uses the same proxy
+   queries as V6.1 and evaluates depths 50, 100, and 200. Fused proxy Recall@10
+   at depth 200 selects the checkpoint, with ties going to the earlier epoch.
+   The chosen model then scores the 4,000 validation queries once at depth 200
+   to report both depths 100 and 200. The report includes the V6.1 reference
+   where available. The confirmed V6.1 full validation Recall@10 at depth 200
+   was 0.50000. Public Kaggle Recall@10 was 0.44707 for V5.1 and 0.54980 for V6.1.
+4. To submit, choose `RUN_MODE = "FINAL"` and set `V62_FINAL_DEPTH` to 50,
+   100, or 200. The default is 100. This reuses the selected checkpoint and
+   reciprocal-rank fusion and writes
+   `artifacts/V6.2/<run>/final-depth-100/2022320108_final.csv` at the default
+   depth.
+
+Epoch checkpoints, recovery state, and score blocks live under
+`artifacts/V6.2/<run>/`. Existing V6 candidate caches can be reused when their
+fingerprints match. If a run pauses at the `V62_EXPERIMENT_MINUTES` or
+`V62_FINAL_MINUTES` budget, rerun with the same configuration to resume.
+Each budget applies to one invocation. The report records the measured
+benchmark throughput and estimated runtimes. With a 256-query proxy, the
+experiment scores 102,400 proxy pairs and 800,000 full-validation pairs,
+besides the 288,000 training pairs. FINAL at depth 100 scores 1,985,800 pairs.
