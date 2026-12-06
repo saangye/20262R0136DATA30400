@@ -3,6 +3,7 @@
 import hashlib
 from importlib.metadata import version
 import json
+import os
 from pathlib import Path
 import time
 
@@ -224,7 +225,40 @@ def record_previous_score(path):
     write_json(path, registry)
 
 
-def run_v6(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_course_sizes=True):
+def final_depth_override(previous, folder, test_queries, depth_text, epoch_text):
+    """Apply an inference-only override without changing the experiment selection."""
+    if not (depth_text or epoch_text):
+        return previous["selection"], None
+    original = previous["selection"]
+    if original["method"] not in {"cross", "fusion"}:
+        raise ValueError("V6 FINAL override requires a saved cross-encoder or fusion selection")
+    depth = int(depth_text) if depth_text else original["depth"]
+    if depth not in {50, 100, 200}:
+        raise ValueError("V6_FINAL_DEPTH must be 50, 100, or 200")
+    if epoch_text:
+        epoch = int(epoch_text)
+        if not 1 <= epoch <= EPOCHS:
+            raise ValueError("V6_FINAL_RERANKER_EPOCH must be 1, 2, or 3")
+        checkpoint = folder / f"best-epoch-{epoch}.pt"
+        if not checkpoint.is_file():
+            raise ValueError(f"Missing trained V6 reranker: {checkpoint}")
+        stage = "V6.1"
+    else:
+        epoch = None
+        checkpoint = Path(original["checkpoint"])
+        stage = original["stage"]
+    choice = {
+        "depth": depth, "checkpoint": str(checkpoint), "stage": stage,
+        "method": original["method"], "checkpoint_epoch_override": epoch,
+        "estimated_final_rerank_seconds":
+            test_queries * depth / previous["benchmark"]["pairs_per_second"] * INFERENCE_MARGIN,
+    }
+    variant = f"final-depth-{depth}" + (f"-epoch-{epoch}" if epoch else "")
+    return choice, variant
+
+
+def run_v6(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_course_sizes=True,
+           final_depth=None, final_reranker_epoch=None):
     if mode not in {"SMOKE", "EXPERIMENT", "FINAL"}:
         raise ValueError("Choose SMOKE, EXPERIMENT, or FINAL for V6")
     if min(settings.V6_TRAIN_BATCH, settings.V6_SCORE_BATCH, settings.V6_PROXY_QUERIES,
@@ -281,7 +315,13 @@ def run_v6(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_cou
     report_path = folder / "report.json"
     previous = json.loads(report_path.read_text()) if report_path.is_file() else {}
     registry = output_dir / "experiment_registry.json"
-    record_previous_score(registry)
+    depth_override = epoch_override = None
+    if mode == "FINAL":
+        depth_override = final_depth if final_depth is not None else os.environ.get("V6_FINAL_DEPTH")
+        epoch_override = (final_reranker_epoch if final_reranker_epoch is not None
+                          else os.environ.get("V6_FINAL_RERANKER_EPOCH"))
+    if not (depth_override or epoch_override):
+        record_previous_score(registry)
 
     def candidates(name, records, depth):
         path = cache / f"{name}-{min(depth, size)}.npy"
@@ -314,7 +354,9 @@ def run_v6(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_cou
     if mode == "FINAL":
         if previous.get("status") != "complete" or previous.get("fingerprint") != fingerprint:
             raise ValueError("Complete a matching V6 EXPERIMENT before FINAL")
-        choice = previous["selection"]
+        choice, variant = final_depth_override(
+            previous, folder, len(data["test"]), depth_override, epoch_override
+        )
         if choice["estimated_final_rerank_seconds"] + (
                 RETRIEVAL_RESERVE_SECONDS if verify_course_sizes else 0
         ) > deadline - time.monotonic():
@@ -323,25 +365,33 @@ def run_v6(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_cou
         ranked = candidates(f"test-{test_key}", data["test"], choice["depth"])
         if choice["stage"] != "dense":
             saved = torch.load(choice["checkpoint"], map_location="cpu", weights_only=True)
+            epoch = choice.get("checkpoint_epoch_override")
+            if epoch is not None and (saved.get("fingerprint") != fingerprint or saved.get("epoch") != epoch):
+                raise ValueError("Requested V6 reranker does not match this run and epoch")
             tokenizer, model = load_reranker(base, device, saved["model"])
             del saved
+            cache_stage = choice["stage"]
+            if variant and Path(choice["checkpoint"]).resolve() != Path(
+                    previous["selection"]["checkpoint"]).resolve():
+                cache_stage += f"-{auto_digest(choice['checkpoint'])[:16]}"
             scores, timing = cached_scores(
-                folder / f"test-{test_key}-{choice['stage']}-{choice['depth']}",
+                folder / f"test-{test_key}-{cache_stage}-{choice['depth']}",
                 [query_text(row) for row in data["test"]], ranked, documents,
                 tokenizer, model, device, bf16, deadline,
             )
             ranked = rerank(ranked, scores, choice["method"])
         else:
             timing = {}
-        destination = folder / "final" / settings.SUBMISSION_NAME
+        destination = folder / (variant or "final") / settings.SUBMISSION_NAME
         write_submission(destination, data["test_ids"], ranked[:, :settings.TOP_K], data["item_ids"])
-        previous.update(submission=str(destination), test_inference_seconds=time.monotonic() - started)
-        register_experiment(registry, previous)
-        write_json(report_path, previous)
+        if variant is None:
+            previous.update(submission=str(destination), test_inference_seconds=time.monotonic() - started)
+            register_experiment(registry, previous)
+            write_json(report_path, previous)
         result = {"experiment_id": "V6", "mode": mode, "status": "complete",
                   "submission": str(destination), "selection": choice,
                   "runtime_seconds": time.monotonic() - started, **timing}
-        write_json(folder / "final.json", result)
+        write_json(destination.parent / "final.json" if variant else folder / "final.json", result)
         return result
 
     if previous.get("status") == "complete":
