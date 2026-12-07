@@ -451,3 +451,76 @@ once at depth 200 and reports both depths 100 and 200 alongside the V6.2
 and V6.3 results. After reviewing the report, set `RUN_MODE = "FINAL"`.
 `V65_FINAL_DEPTH` defaults to 100 and also accepts 50 or 200. The default
 submission path is `artifacts/V6.5/<run>/final-depth-100/2022320108_final.csv`.
+
+## V8.0 ELECTRA with multi-source negatives
+
+V8.0 retains V5.1 dense retrieval and the Balanced-512 semantic inputs from
+V6.3. It initializes a fresh ELECTRA discriminator backbone with a scalar
+relevance head and trains for two epochs. Training mixes V6.3 relevance
+negatives, V5.1 dense negatives, BM25 negatives, and random negatives in
+a 4/2/1/1 ratio by default. Sampling excludes the gold product and previously
+selected IDs, advances through each source's ranked list to fill quotas, and
+uses seeded random fallback when a source runs out. Epoch 1 starts at the
+top of each pool. Epoch 2 can skip one eligible rank for controlled diversity.
+Inference uses V5.1 and ELECTRA with the original V6.3 score fusion.
+
+### Checkpoint eligibility and setup
+
+The pinned checkpoint is `google/electra-base-discriminator` at revision
+`1ae76a97c7e84a4e640876a07453fccd636f0667`. The publisher identifies its
+released English uncased Base as ELECTRA-Base++. The paper describes its
+training mixture as the XLNet corpus, which extends Wikipedia and
+BooksCorpus with ClueWeb, Common Crawl, and Gigaword. Its objective is
+self-supervised replaced-token detection. The release is a pretraining
+checkpoint. The public sources do not give a document-level manifest or an
+Amazon exclusion list for the web corpora. Confirm eligibility with the
+course staff if the course requires certifying that Amazon text is absent.
+[Checkpoint card](https://huggingface.co/google/electra-base-discriminator)
+[Publisher's release](https://github.com/google-research/electra#released-models)
+[Paper, sections 3.1 and appendix D](https://arxiv.org/html/2003.10555)
+
+On SageMaker, download the pinned files using the existing environment.
+This downloads model files from Hugging Face. Pipeline model loads are local.
+
+```python
+from huggingface_hub import snapshot_download
+
+snapshot_download(
+    repo_id="google/electra-base-discriminator",
+    revision="1ae76a97c7e84a4e640876a07453fccd636f0667",
+    local_dir="artifacts/models/electra-base-discriminator-1ae76a9",
+    allow_patterns=["config.json", "pytorch_model.bin", "tokenizer.json",
+                    "tokenizer_config.json", "vocab.txt"],
+)
+```
+
+1. Sync the notebook and modules. Keep `EXPERIMENT = "V8.0"` and
+   `BERT_DEVICE = "auto"`. Point `V8_V63_REPORT` to the completed V6.3
+   report next to the teacher's `cross/best.pt`. Keep the source V5.1
+   checkpoint and caches on the SageMaker volume.
+2. Set `RUN_MODE = "BENCHMARK"` and leave `V8_ALLOW_TRAINING = False`.
+   Restart Kernel → Run All. The report linked in
+   `artifacts/V8.0/latest.json` includes steady scoring and training rates,
+   peak CUDA memory, estimated disk use, and a warning if the cold-cache
+   runtime exceeds four hours. Cache loading and full candidate preparation
+   can add startup time.
+3. Once eligible and approved after reviewing the benchmark, set
+   `V8_ALLOW_TRAINING = True` and `RUN_MODE = "EXPERIMENT"`. Restart
+   Kernel → Run All. Use the same configuration to resume. The default
+   per-invocation budget is `V8_BUDGET_MINUTES = 240`.
+4. Review the proxy and full validation results, then select `FINAL`
+   separately. `V8_FINAL_DEPTH` accepts 50, 100, 200, or 500 and defaults
+   to 100. The default CSV path is
+   `artifacts/V8.0/<run>/final-depth-100/2022320108_final.csv`.
+
+The model-independent `artifacts/hard_negative_mining/<key>/` cache
+stores training dense and BM25 catalog row indices plus the V6.3 raw
+pair scores in resumable shards. Its key includes the split, teacher and
+retriever identities, mining depth, BM25 parameters, and precision. V8.0
+reuses V6.3's sentence-vector shards after checking tokenizer equivalence,
+source identity, shape, type, and finiteness. V6.3 builds product WordPieces
+in memory, so V8.0 tokenizes the catalog once per invocation.
+
+At the default depth the workload includes 800,000 teacher scoring pairs,
+288,000 training pairs, and 902,400 validation scoring pairs over both
+epochs and full validation. FINAL at depth 100 scores 1,985,800 pairs.

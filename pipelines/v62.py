@@ -116,7 +116,7 @@ def score_cache(folder, reviews, candidates, products, tokenizer, model, device,
 
 
 def benchmark(base, device, bf16, reviews, groups, products, inference_reviews, inference_items,
-              deadline, *, forward=cross_scores, warmup=False):
+              deadline, *, forward=cross_scores, warmup=False, model_loader=None):
     """Test memory and throughput on the real input lengths before training."""
     group_batch = settings.V6_TRAIN_BATCH
     microbatch = group_batch
@@ -124,7 +124,7 @@ def benchmark(base, device, bf16, reviews, groups, products, inference_reviews, 
     warmup_seconds = {}
 
     def measure_train(micro):
-        model = BertReranker(encoder).to(device)
+        model = BertReranker(encoder).to(device) if model_loader is None else scratch
         optimizer, schedule = v5_optimizer(model, PEAK_LR, 2)
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
@@ -159,7 +159,10 @@ def benchmark(base, device, bf16, reviews, groups, products, inference_reviews, 
         return (inference_items.size / elapsed,
                 torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None)
 
-    _, tokenizer, encoder = load_offline_bert(base, device)
+    if model_loader is None:
+        _, tokenizer, encoder = load_offline_bert(base, device)
+    else:
+        tokenizer, scratch = model_loader(base, device)
     # A separate scratch model is used for the benchmark and discarded afterward.
     while True:
         try:
@@ -171,7 +174,7 @@ def benchmark(base, device, bf16, reviews, groups, products, inference_reviews, 
         torch.cuda.empty_cache()
         microbatch = max(1, microbatch // 2)
         print(f"V6.2 benchmark retry with {microbatch} query groups per microbatch.")
-    probe_model = BertReranker(encoder).to(device)
+    probe_model = BertReranker(encoder).to(device) if model_loader is None else scratch
     if device.type == "cuda":
         torch.cuda.empty_cache()
     while True:
@@ -483,7 +486,7 @@ def run_v62(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_co
 def train_epochs(labels, candidates, reviews, products, proxy_reviews, proxy_candidates,
                  proxy_gold, depths, tokenizer, model, device, bf16, runtime, folder,
                  key, report, deadline, publish, *, forward=cross_scores, stage="V6.2",
-                 start_epoch=0, optimizer_schedule=None):
+                 start_epoch=0, optimizer_schedule=None, build_groups=None):
     batch_size = runtime["effective_query_batch"]
     steps = (len(labels) + batch_size - 1) // batch_size
     optimizer, scheduler = (v5_optimizer(model, PEAK_LR, EPOCHS * steps)
@@ -518,7 +521,8 @@ def train_epochs(labels, candidates, reviews, products, proxy_reviews, proxy_can
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
             order = np.random.default_rng(settings.SEED + epoch).permutation(len(labels))
-            groups = np.column_stack((labels, choose_negatives(candidates, labels, settings.SEED + 100 + epoch)))
+            groups = (np.column_stack((labels, choose_negatives(candidates, labels, settings.SEED + 100 + epoch)))
+                      if build_groups is None else build_groups(epoch))
             for step in tqdm(range(state["step"], steps), desc=f"{stage} epoch {epoch + 1}"):
                 auto_guard(deadline)
                 selected = order[step * batch_size:(step + 1) * batch_size]

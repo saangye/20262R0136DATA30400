@@ -336,7 +336,8 @@ def load_cross(folder, report, model):
 
 
 def final(folder, report, data, data_dir, cache, base, retriever, source, device,
-          bf16, width, depth, forward, deadline, started, *, parent_folder=None, model_report=None, tokenize_inputs=None):
+          bf16, width, depth, forward, deadline, started, *, parent_folder=None, model_report=None, tokenize_inputs=None,
+          model_loader=None, inference_base=None):
     output = folder / f"final-depth-{depth}"
     test_hash = auto_digest(data_dir / "test_queries.json")[:16]
     name = f"test-{test_hash}"
@@ -357,7 +358,7 @@ def final(folder, report, data, data_dir, cache, base, retriever, source, device
                                          tokenizer, encoder, device, deadline,
                                          reuse_from=parent_folder / "sentences" / name if parent_folder else None)
             del encoder
-            tokenizer, model = load_reranker(base, device)
+            tokenizer, model = (model_loader or load_reranker)(inference_base or base, device)
         else:
             tokenizer, model = load_reranker(base, device)
             reviews, products = tokenize_inputs(data, tokenizer)

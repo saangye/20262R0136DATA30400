@@ -54,7 +54,7 @@ def prepare_sentences(folder, rows, tokenizer, encoder, device, deadline, *, reu
             if reuse_from is not None and (reuse_from / name).is_file():
                 try:
                     previous = np.load(reuse_from / name, allow_pickle=False)
-                    if valid(previous):
+                    if valid(previous) and np.isfinite(previous).all():
                         vectors[start:start + len(block)] = previous
                         continue
                 except (ValueError, OSError, EOFError):
