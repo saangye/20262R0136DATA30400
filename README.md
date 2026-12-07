@@ -617,3 +617,26 @@ returns the top-10 catalog row indices using a saved depth prefix on CPU.
 The notebook does not automatically advance between benchmark, training,
 full validation, or test inference. Compatible disk caches and progress
 checkpoints can be reused after a restart.
+
+### V6.3 + V9.0 cached ensemble
+
+From the SageMaker repository root, run the CPU-only validation sweep:
+
+```bash
+python -m pipelines.ensemble_v9 --artifacts artifacts --data-dir .
+```
+
+Use the dataset directory for `--data-dir` if it differs from the repository
+root. The command uses the established V6.3 and V9.0 run directories. It
+reads query and product ID fields to reconstruct ground truth and verifies the
+selected checkpoint metadata, ordered shortlists, V9.0 score manifest and
+published single-model validation results. Missing or incompatible
+validation shards stop the experiment. This command never regenerates scores
+or calls a model. V6.3's legacy shards carry no independent per-row IDs, so
+their alignment is checked against the reconstructed order and reports.
+
+Reports go to `artifacts/diagnostics/v63-v90-ensemble/{report.json,report.md}`.
+The JSON includes the full grid and paired counts. The Markdown includes
+exploratory ranks, configurations chosen on the seeded selection half and
+scored on the held-out half, and extra test scoring estimates. At greater
+depths, V6.3 test-prefix reuse requires the same first 100 candidates.
