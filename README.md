@@ -537,3 +537,31 @@ packed inputs with matched physical batch limits. Check
 records scorer output dtype, its attention module, and CUDA allocation
 before each phase. CUDA peak figures are reported separately. PyTorch
 chooses the applicable kernel for SDPA on the installed GPU and runtime.
+
+## Post-V8.0 CPU diagnostics
+
+On SageMaker, pull the updated code and set `RUN_MODE = "DIAGNOSTIC"`.
+Keep `EXPERIMENT = "V8.0"` for clarity. Select **Restart Kernel → Run All**.
+This mode bypasses the training and FINAL dispatch and uses CPU only.
+It reads the course files on the instance and prints aggregate results.
+It requires the local approved BERT tokenizer files for token counts,
+and does not load model weights.
+
+The audit looks for the established V6.3 and V8.0 run folders, falling
+back to their `latest.json` pointers. V6.3 identifies the shared V5.1
+candidate cache through its report. V8.0 identifies it through the
+hard-negative mining manifest. Cached scores must reproduce the published
+single-model baselines before the audit uses them. Incompatible or missing
+files yield a partial report and recovery-cost estimates.
+
+Find the Markdown and JSON paths in `artifacts/diagnostics/latest.json`.
+Each completed diagnostic section is saved as it finishes. Rerunning with
+the same inputs reuses those sections, and updated source files get a new
+diagnostic report directory. Keep all files under `artifacts/` on SageMaker.
+Only share aggregate report outputs.
+
+The ensemble sweep is exploratory on the same 4,000 validation queries.
+The truncation diagnostic measures token quotas on gold pairs and does not
+assess which facts survived semantic selection. Review-aware GPU costs are
+planning scenarios based on the paired L4 benchmark and assumed shorter
+sequence caps. This mode never recovers missing score shards by inference.
