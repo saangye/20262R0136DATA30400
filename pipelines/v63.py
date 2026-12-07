@@ -336,7 +336,7 @@ def load_cross(folder, report, model):
 
 
 def final(folder, report, data, data_dir, cache, base, retriever, source, device,
-          bf16, width, depth, forward, deadline, started, *, parent_folder=None, model_report=None):
+          bf16, width, depth, forward, deadline, started, *, parent_folder=None, model_report=None, tokenize_inputs=None):
     output = folder / f"final-depth-{depth}"
     test_hash = auto_digest(data_dir / "test_queries.json")[:16]
     name = f"test-{test_hash}"
@@ -350,13 +350,17 @@ def final(folder, report, data, data_dir, cache, base, retriever, source, device
             candidates = refined(folder, selection, name, data["test"], candidates, data, base,
                                  retriever, source, device, bf16, deadline, report["benchmark"]["v7"])
         candidates = candidates[:, :depth]
-        tokenizer, encoder = frozen_encoder(base, retriever, source, device)
-        products = semantic_products(cache, tokenizer, encoder, data, device)
-        reviews = prepare_sentences(folder / "sentences" / name, split_reviews(data["test"]),
-                                     tokenizer, encoder, device, deadline,
-                                     reuse_from=parent_folder / "sentences" / name if parent_folder else None)
-        del encoder
-        tokenizer, model = load_reranker(base, device)
+        if tokenize_inputs is None:
+            tokenizer, encoder = frozen_encoder(base, retriever, source, device)
+            products = semantic_products(cache, tokenizer, encoder, data, device)
+            reviews = prepare_sentences(folder / "sentences" / name, split_reviews(data["test"]),
+                                         tokenizer, encoder, device, deadline,
+                                         reuse_from=parent_folder / "sentences" / name if parent_folder else None)
+            del encoder
+            tokenizer, model = load_reranker(base, device)
+        else:
+            tokenizer, model = load_reranker(base, device)
+            reviews, products = tokenize_inputs(data, tokenizer)
         model_folder, selected_report = model_report if model_report else (folder / "cross", report)
         load_cross(model_folder, selected_report, model)
         scores, timing = score_cache(output / name, reviews, candidates, products, tokenizer, model,

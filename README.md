@@ -425,3 +425,29 @@ reports the first, last, and mean learning rates used for its updates.
    continuation settings and choose `V64_FINAL_DEPTH` of 50, 100, or 200.
    At the default depth of 100, the submission is saved to
    `artifacts/V6.4/<run>/final-depth-100/2022320108_final.csv`.
+
+## V6.5 Balanced-512 head-tail
+
+V6.5 compares head-tail truncation with V6.3 semantic selection. It starts
+from the approved pretrained BERT-base weights and reuses the frozen V5.1
+shortlist, original split and proxy, rank-band hard negatives, original
+`2e-5` AdamW schedule, effective batch size, and score fusion. Each review
+keeps its full text if it fits. Otherwise it keeps the beginning and end
+in the original order, with the extra token going to the beginning for
+odd quotas. The existing 60/40 initial allocation, redistribution, and
+metadata priorities still apply.
+
+On SageMaker, keep `EXPERIMENT = "V6.5"` and `BERT_DEVICE = "auto"`. Set
+`V65_V63_REPORT` to the completed V6.3 report if its location changed.
+V6.5 reads that report to verify the environment, proxy, and configuration
+and to compare validation scores. Run `SMOKE` for the synthetic check or
+`EXPERIMENT` for the runtime benchmark and two training epochs. Rerun
+with the same settings to resume after a budget pause.
+
+Open `artifacts/V6.5/latest.json` to find the run report. It includes
+epoch-level proxy results at depths 50, 100, and 200, with the highest fused
+Recall@10 at depth 200 selecting the checkpoint. Full validation scores
+once at depth 200 and reports both depths 100 and 200 alongside the V6.2
+and V6.3 results. After reviewing the report, set `RUN_MODE = "FINAL"`.
+`V65_FINAL_DEPTH` defaults to 100 and also accepts 50 or 200. The default
+submission path is `artifacts/V6.5/<run>/final-depth-100/2022320108_final.csv`.
