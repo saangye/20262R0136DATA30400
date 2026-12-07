@@ -30,13 +30,22 @@ INFERENCE_DEPTHS = (*DEPTHS, 500)
 FINAL_REPORTS = {100: .62850, 200: .65000}
 
 
-def load_electra(path, device):
+def load_electra(path, device, *, use_sdpa=True):
     from transformers import AutoTokenizer, ElectraConfig, ElectraModel
 
     torch.manual_seed(settings.SEED)
     tokenizer = AutoTokenizer.from_pretrained(path, local_files_only=True, use_fast=True)
     config = ElectraConfig.from_pretrained(path, local_files_only=True)
+    native_sdpa = use_sdpa and getattr(ElectraModel, "_supports_sdpa", False)
+    config._attn_implementation = "sdpa" if native_sdpa else "eager"
     model = ElectraModel(config)
+    if (use_sdpa and not native_sdpa and not config.is_decoder
+            and getattr(config, "position_embedding_type", "absolute") == "absolute"
+            and hasattr(model.encoder.layer[0].attention.self, "transpose_for_scores")):
+        from .electra_attention import ElectraEncoderSdpa
+
+        for layer in model.encoder.layer:
+            layer.attention.self = ElectraEncoderSdpa(config)
     safe = path / "model.safetensors"
     if safe.exists():
         from safetensors.torch import load_file
@@ -52,6 +61,7 @@ def load_electra(path, device):
         # The released Base weights include a projection that the equal-width encoder never instantiates.
         ignored.update({"embeddings_project.weight", "embeddings_project.bias"})
     model.load_state_dict({key: value for key, value in state.items() if key not in ignored})
+    del state
     return tokenizer, BertReranker(model).to(device).eval()
 
 
@@ -88,6 +98,9 @@ def benchmark_v8(folder, rows, ranks, gold, parts, data, products, base, electra
         features = prepare_sentences(temp / "sentences", sampled_parts, bert_tokenizer, encoder,
                                      device, deadline)
         semantic_rate = max(1, sum(len(r) for row in sampled_parts for r in row)) / (time.monotonic() - began)
+        encoder.cpu()
+        if device.type == "cuda":
+            torch.cuda.empty_cache()
         teacher_tokenizer, teacher = load_reranker(base, device)
         if device.type == "cuda":
             torch.cuda.reset_peak_memory_stats(device)
@@ -114,8 +127,15 @@ def benchmark_v8(folder, rows, ranks, gold, parts, data, products, base, electra
                                   counts, len(docs), settings.SEED, 0)
         if device.type == "cuda":
             torch.cuda.empty_cache()
-        rates = benchmark(electra, device, bf16, features[:b], groups, products, features[:8],
-                          ranks[sample[:8]], deadline, forward=forward, warmup=True, model_loader=load_electra)
+        args = (device, bf16, features[:b], groups, products, features[:8], ranks[sample[:8]], deadline)
+        options = dict(forward=forward, warmup=True, diagnose=True)
+        rates = benchmark(electra, *args, model_loader=load_electra, **options)
+        limits = (rates["training_microbatch"], rates["inference_batch"])
+        bert_rates = benchmark(base, *args, model_loader=load_reranker, batch_limits=limits, **options)
+        if limits != (bert_rates["training_microbatch"], bert_rates["inference_batch"]):
+            rates = benchmark(electra, *args, model_loader=load_electra,
+                              batch_limits=(bert_rates["training_microbatch"], bert_rates["inference_batch"]),
+                              **options)
     inf = rates["inference_pairs_per_second"]
     n_val = data["stats"]["train_queries"] - len(rows)
     n_test = data["stats"]["test_queries"]
@@ -134,6 +154,10 @@ def benchmark_v8(folder, rows, ranks, gold, parts, data, products, base, electra
             sum(timings.values()) - timings["semantic_if_uncached"],
         "final_pair_scoring_seconds": {str(d): n_test * min(d, len(docs)) / inf for d in INFERENCE_DEPTHS},
         "final_cold_sentence_seconds_estimate": prep_total[0] / max(1, len(rows) + n_val) * n_test / semantic_rate,
+        "paired_bert_benchmark": bert_rates,
+        "paired_batches_match": all(rates["diagnostics"][phase]["batch_shapes"] ==
+                                   bert_rates["diagnostics"][phase]["batch_shapes"]
+                                   for phase in ("training", "inference")),
         "teacher_pairs_per_second": teacher_rate, "teacher_peak_cuda_bytes": teacher_peak,
         "semantic_sentences_per_second": semantic_rate,
         "bm25_index_seconds": index_seconds,
@@ -206,7 +230,7 @@ def run_v8(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_cou
     if verify_course_sizes and (model_files.get("pytorch_model.bin") != OFFICIAL_WEIGHTS_SHA256
                                 or "model.safetensors" in model_files):
         raise ValueError("V8.0 expects the unmodified official pinned PyTorch ELECTRA weights")
-    configuration = dict(model="google/electra-base-discriminator", revision=REVISION, weights=model_files,
+    configuration = dict(benchmark_version=2, electra_attention="sdpa_when_supported", model="google/electra-base-discriminator", revision=REVISION, weights=model_files,
                          max_tokens=MAX_TOKENS, prefix_fraction=.25, epochs=2, seed=settings.SEED,
                          peak_learning_rate=2e-5, counts=counts, proxy_hash=proxy_hash,
                          score_batch=settings.V6_SCORE_BATCH)

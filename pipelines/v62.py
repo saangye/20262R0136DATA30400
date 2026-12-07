@@ -116,17 +116,35 @@ def score_cache(folder, reviews, candidates, products, tokenizer, model, device,
 
 
 def benchmark(base, device, bf16, reviews, groups, products, inference_reviews, inference_items,
-              deadline, *, forward=cross_scores, warmup=False, model_loader=None):
+              deadline, *, forward=cross_scores, warmup=False, model_loader=None, diagnose=False, batch_limits=None):
     """Test memory and throughput on the real input lengths before training."""
     group_batch = settings.V6_TRAIN_BATCH
     microbatch = group_batch
     score_batch = settings.V6_SCORE_BATCH
+    if batch_limits is not None:
+        microbatch = min(microbatch, batch_limits[0])
+        score_batch = min(score_batch, batch_limits[1])
     warmup_seconds = {}
+    diagnostics = {"bf16_requested": bool(bf16)}
+    phase = "training"
+
+    def observe_inputs(_module, _args, tokens):
+        rows, width = tokens["input_ids"].shape
+        shapes = diagnostics.setdefault(phase, {}).setdefault("batch_shapes", {})
+        label = f"{rows}x{width}"
+        shapes[label] = shapes.get(label, 0) + 1
+
+    def observe_dtype(_module, _args, logits):
+        diagnostics.setdefault(phase, {})["head_output_dtype"] = str(logits.dtype)
 
     def measure_train(micro):
+        if diagnose:
+            diagnostics[phase] = {}
         model = BertReranker(encoder).to(device) if model_loader is None else scratch
         optimizer, schedule = v5_optimizer(model, PEAK_LR, 2)
         if device.type == "cuda":
+            if diagnose:
+                diagnostics.setdefault(phase, {})["baseline_cuda_bytes"] = torch.cuda.memory_allocated(device)
             torch.cuda.reset_peak_memory_stats(device)
         if warmup:
             warm_started = time.monotonic()
@@ -140,12 +158,20 @@ def benchmark(base, device, bf16, reviews, groups, products, inference_reviews, 
             auto_guard(deadline)
             training_step(reviews, groups, products, tokenizer, model, device, bf16,
                           optimizer, schedule, micro, forward=forward)
+        if diagnose:
+            optimizer.zero_grad(set_to_none=True)
+            if device.type == "cuda":
+                torch.cuda.synchronize(device)
         elapsed = time.monotonic() - started
         return (2 * groups.size / elapsed,
                 torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None)
 
     def measure_score(batch):
+        if diagnose:
+            diagnostics[phase] = {}
         if device.type == "cuda":
+            if diagnose:
+                diagnostics.setdefault(phase, {})["baseline_cuda_bytes"] = torch.cuda.memory_allocated(device)
             torch.cuda.reset_peak_memory_stats(device)
         if warmup:
             warm_started = time.monotonic()
@@ -163,6 +189,12 @@ def benchmark(base, device, bf16, reviews, groups, products, inference_reviews, 
         _, tokenizer, encoder = load_offline_bert(base, device)
     else:
         tokenizer, scratch = model_loader(base, device)
+        if diagnose:
+            attention = scratch.encoder.encoder.layer[0].attention.self
+            diagnostics["attention_class"] = type(attention).__name__
+            diagnostics["attention_config"] = scratch.encoder.config._attn_implementation
+            scratch.encoder.register_forward_pre_hook(observe_inputs, with_kwargs=True)
+            scratch.score.register_forward_hook(observe_dtype)
     # A separate scratch model is used for the benchmark and discarded afterward.
     while True:
         try:
@@ -171,10 +203,13 @@ def benchmark(base, device, bf16, reviews, groups, products, inference_reviews, 
         except torch.cuda.OutOfMemoryError:
             if device.type != "cuda" or microbatch <= 1:
                 raise
+        if model_loader is not None:
+            scratch.zero_grad(set_to_none=True)
         torch.cuda.empty_cache()
         microbatch = max(1, microbatch // 2)
         print(f"V6.2 benchmark retry with {microbatch} query groups per microbatch.")
     probe_model = BertReranker(encoder).to(device) if model_loader is None else scratch
+    phase = "inference"
     if device.type == "cuda":
         torch.cuda.empty_cache()
     while True:
@@ -192,6 +227,7 @@ def benchmark(base, device, bf16, reviews, groups, products, inference_reviews, 
         "effective_query_batch": group_batch, "training_microbatch": microbatch,
         "inference_batch": score_batch,
         **({"warmup_seconds": warmup_seconds} if warmup else {}),
+        **({"diagnostics": diagnostics} if diagnose else {}),
     }
 
 

@@ -524,3 +524,16 @@ in memory, so V8.0 tokenizes the catalog once per invocation.
 At the default depth the workload includes 800,000 teacher scoring pairs,
 288,000 training pairs, and 902,400 validation scoring pairs over both
 epochs and full validation. FINAL at depth 100 scores 1,985,800 pairs.
+
+### V8.0 paired benchmark diagnostics
+
+Rerun `BENCHMARK` after syncing the attention update. The revised report
+uses a new benchmark fingerprint and keeps the existing retrieval and
+teacher-mining cache keys. It benchmarks BERT and ELECTRA on the same
+packed inputs with matched physical batch limits. Check
+`benchmark.v63.diagnostics` for ELECTRA,
+`estimate.paired_bert_benchmark.diagnostics` for BERT, and
+`estimate.paired_batches_match` for the observed batch shapes. Each model
+records scorer output dtype, its attention module, and CUDA allocation
+before each phase. CUDA peak figures are reported separately. PyTorch
+chooses the applicable kernel for SDPA on the installed GPU and runtime.
