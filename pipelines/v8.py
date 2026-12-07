@@ -47,9 +47,11 @@ def load_electra(path, device):
     prefix = "electra."
     if any(key.startswith(prefix) for key in state):
         state = {key[len(prefix):]: value for key, value in state.items() if key.startswith(prefix)}
-    state = {key: value for key, value in state.items()
-             if key not in {"embeddings.position_ids", "embeddings.token_type_ids"}}
-    model.load_state_dict(state)
+    ignored = {"embeddings.position_ids", "embeddings.token_type_ids"}
+    if config.embedding_size == config.hidden_size and not hasattr(model, "embeddings_project"):
+        # The released Base weights include a projection that the equal-width encoder never instantiates.
+        ignored.update({"embeddings_project.weight", "embeddings_project.bias"})
+    model.load_state_dict({key: value for key, value in state.items() if key not in ignored})
     return tokenizer, BertReranker(model).to(device).eval()
 
 
@@ -371,7 +373,12 @@ def smoke(output_dir, device):
         bert.save_pretrained(folder)
         config = ElectraConfig(vocab_size=len(words.split()), embedding_size=16, hidden_size=16,
                                num_hidden_layers=1, num_attention_heads=2, intermediate_size=32)
-        ElectraForPreTraining(config).save_pretrained(folder)
+        pretrained = ElectraForPreTraining(config)
+        config.save_pretrained(folder)
+        weights = pretrained.state_dict()
+        weights["electra.embeddings_project.weight"] = torch.eye(config.hidden_size)
+        weights["electra.embeddings_project.bias"] = torch.zeros(config.hidden_size)
+        torch.save(weights, folder / "pytorch_model.bin")
         tokenizer, model = load_electra(folder, device)
         verify_tokenizer(bert, tokenizer)
         from .balanced import tokenize_products
