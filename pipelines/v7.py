@@ -179,6 +179,7 @@ def refine(folder, model, tokenizer, queries, candidates, shards, device, bf16, 
     for start in tqdm(range(0, len(queries), SCORE_ROWS), desc="V7 MaxSim", unit="block"):
         auto_guard(deadline)
         rows = candidates[start:start + SCORE_ROWS]
+        expected = np.sort(rows, axis=1)
 
         def build():
             started = time.monotonic()
@@ -190,7 +191,8 @@ def refine(folder, model, tokenizer, queries, candidates, shards, device, bf16, 
             return np.take_along_axis(rows, order, axis=1).astype(np.int32)
 
         blocks.append(auto_cache_array(folder / f"{start:06d}.npy", build,
-                                       lambda a: a.shape == rows.shape and a.dtype == np.int32))
+                                       lambda a: a.shape == rows.shape and a.dtype == np.int32
+                                       and np.array_equal(np.sort(a, axis=1), expected)))
         write_json(timing_path, timing)
     return np.vstack(blocks)
 

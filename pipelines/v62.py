@@ -482,12 +482,14 @@ def run_v62(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_co
 
 def train_epochs(labels, candidates, reviews, products, proxy_reviews, proxy_candidates,
                  proxy_gold, depths, tokenizer, model, device, bf16, runtime, folder,
-                 key, report, deadline, publish, *, forward=cross_scores, stage="V6.2"):
+                 key, report, deadline, publish, *, forward=cross_scores, stage="V6.2",
+                 start_epoch=0, optimizer_schedule=None):
     batch_size = runtime["effective_query_batch"]
     steps = (len(labels) + batch_size - 1) // batch_size
-    optimizer, scheduler = v5_optimizer(model, PEAK_LR, EPOCHS * steps)
+    optimizer, scheduler = (v5_optimizer(model, PEAK_LR, EPOCHS * steps)
+                            if optimizer_schedule is None else optimizer_schedule)
     resume = folder / "resume.pt"
-    state = {"epoch": 0, "step": 0, "loss": 0.0, "seen": 0, "training_seconds": 0.0}
+    state = {"epoch": start_epoch, "step": 0, "loss": 0.0, "seen": 0, "training_seconds": 0.0}
     if resume.is_file():
         saved = torch.load(resume, map_location="cpu", weights_only=True)
         if saved["fingerprint"] != key:
@@ -497,6 +499,8 @@ def train_epochs(labels, candidates, reviews, products, proxy_reviews, proxy_can
         scheduler.load_state_dict(saved["scheduler"])
         state = saved["state"]
         report.update(saved["progress"])
+        if report.get("best_epoch", start_epoch) > start_epoch:
+            report["artifacts"]["checkpoint"] = str(folder / "best.pt")
         del saved
         print(f"Resuming {stage} epoch {state['epoch'] + 1}, batch {state['step']}.", flush=True)
 
@@ -509,7 +513,7 @@ def train_epochs(labels, candidates, reviews, products, proxy_reviews, proxy_can
         publish()
 
     try:
-        while state["epoch"] < EPOCHS:
+        while state["epoch"] < start_epoch + EPOCHS:
             epoch = state["epoch"]
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
@@ -519,11 +523,16 @@ def train_epochs(labels, candidates, reviews, products, proxy_reviews, proxy_can
                 auto_guard(deadline)
                 selected = order[step * batch_size:(step + 1) * batch_size]
                 torch.manual_seed(settings.SEED + epoch * steps + step)
+                lr = optimizer.param_groups[0]["lr"]
                 started = time.monotonic()
                 loss = training_step([reviews[i] for i in selected], groups[selected], products,
                                      tokenizer, model, device, bf16, optimizer, scheduler,
                                      runtime["training_microbatch"], forward=forward)
                 elapsed = time.monotonic() - started
+                if optimizer_schedule is not None:
+                    state.setdefault("first_lr", lr)
+                    state["last_lr"] = lr
+                    state["sum_lr"] = state.get("sum_lr", 0.) + lr
                 state["loss"] += loss * len(selected)
                 state["seen"] += len(selected)
                 state["training_seconds"] += elapsed
@@ -550,6 +559,13 @@ def train_epochs(labels, candidates, reviews, products, proxy_reviews, proxy_can
                 "training_pairs_per_second": state["seen"] * (1 + NEGATIVES) / state["training_seconds"],
                 "peak_cuda_allocated_bytes": peak, "throughput": timing,
             })
+            if optimizer_schedule is not None:
+                report["epochs"][-1]["learning_rate"] = {
+                    "first_update": state["first_lr"], "last_update": state["last_lr"],
+                    "mean_update": state["sum_lr"] / steps, "after_epoch": optimizer.param_groups[0]["lr"],
+                }
+                for key_name in ("first_lr", "last_lr", "sum_lr"):
+                    del state[key_name]
             checkpoint = {"fingerprint": key, "epoch": epoch + 1, "model": model.state_dict()}
             auto_checkpoint(epoch_path, checkpoint)
             if fused["Recall@10"] > report.get("best_proxy_recall_at_10", -1):

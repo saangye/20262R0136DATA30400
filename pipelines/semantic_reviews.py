@@ -22,7 +22,7 @@ def split_reviews(records):
              for review in row["reviews"]] for row in records]
 
 
-def prepare_sentences(folder, rows, tokenizer, encoder, device, deadline):
+def prepare_sentences(folder, rows, tokenizer, encoder, device, deadline, *, reuse_from=None):
     """Cache normalized sentence vectors in dataset order without writing text to disk."""
     folder.mkdir(parents=True, exist_ok=True)
     texts = [text for row in rows for review in row for text in review]
@@ -46,10 +46,20 @@ def prepare_sentences(folder, rows, tokenizer, encoder, device, deadline):
                     parts.append(batch.cpu().numpy().astype(np.float16))
                 return np.concatenate(parts)
 
-            vectors[start:start + len(block)] = auto_cache_array(
-                folder / f"{start:08d}.npy", build,
-                lambda a: a.shape == (len(block), encoder.config.hidden_size) and a.dtype == np.float16,
-            )
+            name = f"{start:08d}.npy"
+
+            def valid(array):
+                return array.shape == (len(block), encoder.config.hidden_size) and array.dtype == np.float16
+
+            if reuse_from is not None and (reuse_from / name).is_file():
+                try:
+                    previous = np.load(reuse_from / name, allow_pickle=False)
+                    if valid(previous):
+                        vectors[start:start + len(block)] = previous
+                        continue
+                except (ValueError, OSError, EOFError):
+                    pass
+            vectors[start:start + len(block)] = auto_cache_array(folder / name, build, valid)
     result = []
     for i, row in enumerate(rows):
         a, b = starts[i:i + 2]

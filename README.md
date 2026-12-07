@@ -387,3 +387,41 @@ After reviewing validation, switch to `FINAL`. Set `V63_FINAL_DEPTH` to
 reuses the selected checkpoints without training or validation. The default
 submission path is
 `artifacts/V6.3/<run>/final-depth-200/2022320108_final.csv`.
+
+## V6.4 continued training
+
+V6.4 starts from `artifacts/V6.3/69c6632b070bd37c/cross/best.pt` and trains
+epochs 3 and 4. It uses the same frozen V5.1 candidates, input construction,
+negative sampling, effective batch size, split, and precision as the source
+V6.3 run. It reuses V6.3's sentence-vector shards and encodes only missing
+or invalid shards into V6.4's artifact directory. V6.3 stores sentence
+vectors on disk and builds WordPiece IDs in memory, so V6.4 rebuilds the
+in-memory IDs when it starts.
+
+The original V6.3 scheduler decays to zero at the last update. V6.4 records
+the actual end LR when the source recovery state is readable. When
+`cross/resume.pt` contains optimizer state for the exact epoch-2 weights,
+V6.4 restores the AdamW moments. Otherwise it starts with fresh AdamW
+moments and records the run as checkpoint-based continued fine-tuning.
+Both paths use a dedicated linear decay from `V64_LEARNING_RATE` (default
+`5e-6`) to zero over the two added epochs, without warm-up. Each epoch
+reports the first, last, and mean learning rates used for its updates.
+
+1. Keep the V6.3 run, its `cross/resume.pt` if available, and the V5.1
+   retriever and caches on the same SageMaker volume. Use the same
+   environment as the source run.
+2. Set `EXPERIMENT = "V6.4"` and `RUN_MODE = "EXPERIMENT"`, then choose
+   Restart Kernel → Run All. Keep `BERT_DEVICE = "auto"`. The notebook
+   estimates runtime using the source run's measured throughput before
+   launching training. Rerunning with the same settings resumes from the
+   V6.4 recovery checkpoint after a budget pause.
+3. Review the report linked in `artifacts/V6.4/latest.json`. The original
+   epoch 2 competes with epochs 3 and 4 by fused proxy Recall@10 at depth
+   200 and wins ties. If a new checkpoint wins, one full validation pass
+   reports depths 100 and 200. Otherwise the report reuses V6.3's results.
+   The V6.3 validation references are 0.62850 at depth 100 and 0.65000 at
+   depth 200. Its public Kaggle result was 0.66351 at depth 100.
+4. Set `RUN_MODE = "FINAL"` after reviewing validation. Keep the same
+   continuation settings and choose `V64_FINAL_DEPTH` of 50, 100, or 200.
+   At the default depth of 100, the submission is saved to
+   `artifacts/V6.4/<run>/final-depth-100/2022320108_final.csv`.

@@ -236,11 +236,24 @@ def run_v63(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_co
             v7.fit(work, v7_report, publish, model, tokenizer, v7.query_ids(tokenizer, train),
                    v7.query_ids(tokenizer, val), product_ids, train_ranks, val_ranks,
                    labels, gold, device, bf16, deadline, bench["v7"])
+            del model, product_ids
+            ceiling = report["v51_candidate_recall"]["Recall@500"]
+            for epoch in v7_report["epochs"]:
+                if epoch["metrics"]["Recall@500"] == ceiling:
+                    continue
+                print(f"Rechecking V7 epoch {epoch['epoch']} shortlist using its saved weights.", flush=True)
+                repaired = refined(folder, {"best": epoch}, "validation", val, val_ranks, data,
+                                   base, retriever, source, device, bf16, deadline, bench["v7"])
+                metrics = v7.coverage(repaired, gold)
+                if metrics["Recall@500"] != ceiling:
+                    raise RuntimeError("V7 validation did not preserve the V5.1 shortlist")
+                epoch.setdefault("metrics_before_shortlist_recheck", epoch["metrics"])
+                epoch["metrics"] = metrics
+                publish()
             best = max(v7_report["epochs"], key=lambda e: v7.quality(e["metrics"]))
             selected = "V7" if v7.quality(best["metrics"]) > v7.quality(report["v51_candidate_recall"]) else "V5.1"
             v7_report["selection"] = {"generator": selected, "best": best,
                                      "criterion": "Recall@100, then Recall@200; full ties keep V5.1"}
-            del model, product_ids
             publish()
         selection = v7_report["selection"]
         report["candidate_generator"] = selection["generator"]
@@ -323,7 +336,7 @@ def load_cross(folder, report, model):
 
 
 def final(folder, report, data, data_dir, cache, base, retriever, source, device,
-          bf16, width, depth, forward, deadline, started):
+          bf16, width, depth, forward, deadline, started, *, parent_folder=None, model_report=None):
     output = folder / f"final-depth-{depth}"
     test_hash = auto_digest(data_dir / "test_queries.json")[:16]
     name = f"test-{test_hash}"
@@ -340,10 +353,12 @@ def final(folder, report, data, data_dir, cache, base, retriever, source, device
         tokenizer, encoder = frozen_encoder(base, retriever, source, device)
         products = semantic_products(cache, tokenizer, encoder, data, device)
         reviews = prepare_sentences(folder / "sentences" / name, split_reviews(data["test"]),
-                                     tokenizer, encoder, device, deadline)
+                                     tokenizer, encoder, device, deadline,
+                                     reuse_from=parent_folder / "sentences" / name if parent_folder else None)
         del encoder
         tokenizer, model = load_reranker(base, device)
-        load_cross(folder / "cross", report, model)
+        model_folder, selected_report = model_report if model_report else (folder / "cross", report)
+        load_cross(model_folder, selected_report, model)
         scores, timing = score_cache(output / name, reviews, candidates, products, tokenizer, model,
                                      device, bf16, report["benchmark"]["v63"]["inference_batch"],
                                      deadline, forward=forward)
@@ -354,8 +369,10 @@ def final(folder, report, data, data_dir, cache, base, retriever, source, device
                   "peak_cuda_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None}
     except AutoBudgetReached:
         result = {"status": "budget_paused"}
-    result.update(experiment_id="V6.3", mode="FINAL", depth=depth, candidate_generator=selection["generator"],
-                  checkpoint=str(folder / "cross" / "best.pt"), runtime_seconds=time.monotonic() - started)
+    model_folder = model_report[0] if model_report else folder / "cross"
+    result.update(experiment_id=report["experiment_id"], mode="FINAL", depth=depth,
+                  candidate_generator=selection["generator"],
+                  checkpoint=str(model_folder / "best.pt"), runtime_seconds=time.monotonic() - started)
     write_json(output / "final.json", result)
     return result
 
