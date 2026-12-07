@@ -565,3 +565,55 @@ The truncation diagnostic measures token quotas on gold pairs and does not
 assess which facts survived semantic selection. Review-aware GPU costs are
 planning scenarios based on the paired L4 benchmark and assumed shorter
 sequence caps. This mode never recovers missing score shards by inference.
+
+## V9.0 hierarchical 3+2 reranker
+
+V9.0 reranks frozen V5.1 candidates directly. It sends reviews 1–3 and 4–5
+through one shared BERT encoder in one batched call per microbatch. Each
+review–product branch has up to 384 tokens, with the original semantic
+selection and a 60/40 starting budget. A learned gate combines the two
+CLS vectors. The relevance head also sees their absolute difference and
+elementwise product. The benchmark reports both complete query–product
+pairs per second and twice that amount in BERT branch pairs per second.
+
+V9.0 loads only the shared encoder weights from the V6.3 checkpoint and
+initializes a new head. The initial learning rates are `5e-6` for the
+pretrained encoder and `2e-5` for the fresh head, with the V6.3 linear
+warmup and decay shape. Both groups train jointly through one listwise
+loss per query. The effective batch remains four queries, with gradient
+accumulation if the benchmark has to lower the microbatch.
+
+### SageMaker execution
+
+1. Sync the notebook, `pipelines/v9.py`, and `pipelines/balanced.py`. Keep
+   `EXPERIMENT = "V9.0"` and `BERT_DEVICE = "auto"`.
+   `V9_SOURCE_CHECKPOINT` defaults to
+   `artifacts/V6.3/69c6632b070bd37c/cross/best.pt`.
+2. Set `RUN_MODE = "BENCHMARK"`, leave both approval flags `False`, then
+   **Restart Kernel → Run All**. The benchmark uses a bounded training
+   sample and discards all benchmark updates. Check the report linked by
+   `artifacts/V9.0/latest.json` for real BF16 output dtype, SDPA profiling,
+   throughput, peak VRAM, unique metadata/review retention and time
+   estimates for two epochs, proxy and full validation, and test depths
+   50, 100, 150, and 200. Estimates use complete two-branch pairs.
+3. After separate approval, select `RUN_MODE = "EXPERIMENT"` and
+   `V9_ALLOW_TRAINING = True`. The run stops at `proxy_complete` after
+   selecting a checkpoint by depth-200 fused proxy Recall@10. It reports
+   paired wins and losses where archived V6.3 proxy scores reproduce the
+   published baselines. A lower proxy score or a small difference should
+   be reviewed before spending on full validation.
+4. After reviewing the proxy, select `RUN_MODE = "VALIDATE"` and
+   `V9_ALLOW_FULL_VALIDATION = True` to score full validation once at
+   depth 200 and report depths 100 and 200.
+5. Select `RUN_MODE = "FINAL"` separately once validation is complete.
+   The default is `V9_FINAL_DEPTH = 100`. The test score bundle and CSV
+   appear under `artifacts/V9.0/<run>/final-depth-100/<test-fingerprint>/`.
+
+Full-validation and test score bundles store query IDs, catalog item IDs,
+ordered candidate row indices, V5.1 cosine scores, V9.0 relevance scores,
+and fusion settings. For example,
+`pipelines.v9.rerank_saved(bundle_path, depth=50, cross_weight=.75)`
+returns the top-10 catalog row indices using a saved depth prefix on CPU.
+The notebook does not automatically advance between benchmark, training,
+full validation, or test inference. Compatible disk caches and progress
+checkpoints can be reused after a restart.

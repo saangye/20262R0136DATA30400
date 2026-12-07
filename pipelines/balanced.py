@@ -48,10 +48,11 @@ def equal_review_quotas(lengths, budget):
 
 
 def balanced_inputs(groups, limit, tokenizer, *, select=None):
-    reviews, fields = groups[:5], groups[5:]
+    reviews, fields = groups[:-len(FIELDS)], groups[-len(FIELDS):]
+    separators = len(reviews) - 1
     review_lengths, field_lengths = [len(g) for g in reviews], [len(g) for g in fields]
     pair_specials = tokenizer.num_special_tokens_to_add(pair=True)
-    content = limit - pair_specials - (len(reviews) - 1)
+    content = limit - pair_specials - separators
     review_need, product_need = sum(review_lengths), sum(field_lengths)
     review_budget = min(review_need, round(0.60 * content))
     product_budget = min(product_need, content - review_budget)
@@ -78,7 +79,7 @@ def balanced_inputs(groups, limit, tokenizer, *, select=None):
     product_tokens = [token for tokens, count in zip(fields, field_counts) for token in tokens[:count]]
     pair = tokenizer.build_inputs_with_special_tokens(review_tokens, product_tokens)
     retained = review_counts + field_counts
-    assert len(pair) == sum(retained) + pair_specials + 4 <= limit
+    assert len(pair) == sum(retained) + pair_specials + separators <= limit
     assert sum(retained) == min(review_need + product_need, content)
     assert all(actual == 0 or kept > 0 for actual, kept in zip(review_lengths, review_counts))
     token_types = tokenizer.create_token_type_ids_from_sequences(review_tokens, product_tokens)
