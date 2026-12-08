@@ -185,7 +185,7 @@ def run_v63(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_co
         if report.get("status") != "complete" or report["fingerprint"] != key:
             raise ValueError("Complete the matching V6.3 EXPERIMENT before FINAL")
         return final(folder, report, data, data_dir, cache, base, retriever, source, device, bf16,
-                     width, depth, forward, deadline, started)
+                     width, depth, forward, deadline, started, incremental=True)
     if report.get("status") == "complete":
         return report
     elapsed = report.get("runtime_seconds", 0.)
@@ -337,13 +337,14 @@ def load_cross(folder, report, model):
 
 def final(folder, report, data, data_dir, cache, base, retriever, source, device,
           bf16, width, depth, forward, deadline, started, *, parent_folder=None, model_report=None, tokenize_inputs=None,
-          model_loader=None, inference_base=None, save_pair_scores=False):
+          model_loader=None, inference_base=None, save_pair_scores=False, incremental=False):
     output = folder / f"final-depth-{depth}"
-    test_hash = auto_digest(data_dir / "test_queries.json")[:16]
-    name = f"test-{test_hash}"
+    test_hash = auto_digest(data_dir / "test_queries.json")
+    name = f"test-{test_hash[:16]}"
     selection = report["v7"]["selection"]
     model_folder, selected_report = model_report if model_report else (folder / "cross", report)
     bundle = output / name
+    save_pair_scores = save_pair_scores or incremental
     if save_pair_scores:
         if tokenize_inputs is not None:
             raise ValueError("Saved dense scores require the frozen encoder input path")
@@ -351,6 +352,7 @@ def final(folder, report, data, data_dir, cache, base, retriever, source, device
 
         output = bundle
         checkpoint_hash = auto_digest(model_folder / "best.pt")
+    prefixes = []
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     try:
@@ -366,7 +368,15 @@ def final(folder, report, data, data_dir, cache, base, retriever, source, device
             reviews = prepare_sentences(folder / "sentences" / name, split_reviews(data["test"]),
                                          tokenizer, encoder, device, deadline,
                                          reuse_from=parent_folder / "sentences" / name if parent_folder else None)
-            if save_pair_scores:
+            if incremental:
+                from .final_score_cache import bind_bundle, incremental_dense, prefix_sources
+                manifest = bind_bundle(bundle, candidates, data["test_ids"], data["item_ids"],
+                                       selected_report, checkpoint_hash, test_hash)
+                prefixes = prefix_sources(folder, bundle, cache, name, candidates, selected_report,
+                                          model_folder / "best.pt", manifest, folder.parent.parent)
+                incremental_dense(bundle, cache, test_hash, candidates, data["test"],
+                                  tokenizer, encoder, device, deadline)
+            elif save_pair_scores:
                 pair_files(bundle, candidates, data["test"], data["item_ids"],
                            configuration={"fingerprint": selected_report["fingerprint"],
                                           "epoch": selected_report["best_epoch"],
@@ -379,12 +389,19 @@ def final(folder, report, data, data_dir, cache, base, retriever, source, device
             tokenizer, model = load_reranker(base, device)
             reviews, products = tokenize_inputs(data, tokenizer)
         load_cross(model_folder, selected_report, model)
-        scores, timing = score_cache(bundle / "relevance" if save_pair_scores else bundle, reviews, candidates, products, tokenizer, model,
-                                     device, bf16, report["benchmark"]["v63"]["inference_batch"],
-                                     deadline, forward=forward)
+        batch = report["benchmark"]["v63"]["inference_batch"]
+        if incremental:
+            from .final_score_cache import incremental_scores
+            scores, timing = incremental_scores(bundle, candidates, prefixes, reviews, products, tokenizer,
+                                                model, device, bf16, batch, deadline, forward)
+        else:
+            scores, timing = score_cache(bundle / "relevance" if save_pair_scores else bundle, reviews,
+                                         candidates, products, tokenizer, model, device, bf16, batch,
+                                         deadline, forward=forward)
         ranked = rerank(candidates, scores, "fusion")
         submission = output / settings.SUBMISSION_NAME
-        write_submission(submission, data["test_ids"], ranked[:, :settings.TOP_K], data["item_ids"])
+        if not incremental or not submission.exists():
+            write_submission(submission, data["test_ids"], ranked[:, :settings.TOP_K], data["item_ids"])
         result = {"status": "complete", "submission": str(submission), "throughput": timing,
                   "peak_cuda_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None}
     except AutoBudgetReached:
@@ -395,7 +412,15 @@ def final(folder, report, data, data_dir, cache, base, retriever, source, device
     result.update(experiment_id=report["experiment_id"], mode="FINAL", depth=depth,
                   candidate_generator=selection["generator"],
                   checkpoint=str(model_folder / "best.pt"), runtime_seconds=time.monotonic() - started)
-    write_json(output / "final.json", result)
+    if incremental and prefixes:
+        result["prefix_sources"] = [{"depth": d, "path": str(p), "provenance": provenance}
+                                    for d, p, provenance in prefixes]
+    saved_final = output / "final.json"
+    if incremental and saved_final.exists():
+        previous = json.loads(saved_final.read_text())
+        if previous.get("status") == "complete":
+            return previous
+    write_json(saved_final, result)
     return result
 
 

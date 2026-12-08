@@ -247,7 +247,7 @@ def run_v8(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_cou
             raise ValueError("Complete the matching V8.0 EXPERIMENT before FINAL")
         return final(folder, report, data, data_dir, cache, base, retriever, source, device, bf16,
                      width, depth, forward, deadline, start, parent_folder=parent,
-                     model_loader=load_electra, inference_base=electra)
+                     model_loader=load_electra, inference_base=electra, incremental=True)
     if mode == "BENCHMARK" and "estimate" in report:
         return report
     if report.get("status") == "complete":

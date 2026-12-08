@@ -705,3 +705,96 @@ reports exploratory maxima separately from results on the seeded held-out
 half. Missing or incompatible validation artifacts stop the run. FINAL
 cost estimates count only compatible cached score blocks and never run
 inference. Outputs are under `artifacts/diagnostics/v63-v80-v90-ensemble/`.
+
+## Cached V6.3 + V8.0 submissions
+
+The legacy individual FINAL modes saved raw cross-encoder shards, linked
+to the test hash and V5.1 order. Both updated FINAL paths additionally
+write portable scores and alignment manifests at
+\`artifacts/<model>/<run>/final-depth-<depth>/test-<hash>/\`. V6.3 can copy
+valid legacy depth-100 prefixes and score just candidates ranked 101–200
+for a depth-200 run. Reuse requires matching test hash, checkpoint path,
+and ordered V5.1 shortlist. The old shards do not carry historical weight
+hashes. New bundles bind the exact checkpoint SHA-256. Existing score shards
+remain intact. The updated paths also share resumable dense cosine shards.
+
+In the SageMaker terminal, check the existing caches and planned work:
+
+\`\`\`bash
+python -m pipelines.ensemble_submit plan --artifacts artifacts --data-dir .
+\`\`\`
+
+To fill missing score pairs, use these notebook setup values and select
+**Restart Kernel → Run All** for each model separately:
+
+\`\`\`python
+EXPERIMENT = "V6.3"
+RUN_MODE = "FINAL"
+V63_FINAL_DEPTH = 200
+\`\`\`
+
+\`\`\`python
+EXPERIMENT = "V8.0"
+RUN_MODE = "FINAL"
+V8_FINAL_DEPTH = 200
+\`\`\`
+
+Keep the same environment and other source-run settings you used for
+validation. Inspect the notebook's \`score_bundle\` and \`throughput\` fields.
+A budget pause can be resumed with the same settings. FINAL reads the
+existing selected checkpoints.
+
+Tune configurations and generate the submissions from the terminal. The
+following commands use CPU and do not load model weights:
+
+\`\`\`bash
+python -m pipelines.ensemble_submit search --artifacts artifacts --data-dir . \
+  --out artifacts/diagnostics/submission-search --count 100
+
+python -m pipelines.ensemble_submit batch \
+  --config artifacts/diagnostics/submission-search/configurations.json \
+  --bundle "V6.3=\$V63_BUNDLE" --bundle "V8.0=\$V8_BUNDLE" \
+  --out artifacts/ensemble-submissions
+\`\`\`
+
+Set \`V63_BUNDLE\` and \`V8_BUNDLE\` to the two notebook-reported directories.
+Search uses cached full-validation scores. It deduplicates top-ten rankings
+and chooses configurations whose top-ten order differs on at least 1% of\nthe seeded selection half, then reports held-out metrics. The full
+validation maxima are exploratory. Joint fusion with dense cosines is
+available for manual test configurations. Search uses the original rank-post
+dense fusion because the legacy validation caches contain dense ranks.
+
+For manual submissions, pass a single JSON configuration to \`--config\`.
+For example:
+
+\`\`\`json
+{
+  "depth": 150,
+  "weights": {"V6.3": 0.6, "V8.0": 0.4},
+  "dense_weight": 0.25,
+  "dense_mode": "rank_post",
+  "normalization": "softmax",
+  "temperature": 0.5,
+  "fusion": "score",
+  "rank_constant": 20,
+  "adaptive": false
+}
+\`\`\`
+
+Depth can be any integer from 10 through the largest common cached depth
+of the selected models. \`fusion\` accepts \`score\` or \`rrf\`. RRF uses
+\`1 / (rank_constant + rank)\`; normalization choices govern score fusion.
+\`dense_mode\` accepts \`joint\` to blend dense cosine scores in score mode
+or dense ranks in RRF mode, or \`rank_post\` to fuse the combined reranker
+rank with the saved V5.1 rank. The dense weight is applied once. Adaptive
+fusion scales model weights per query by one plus the standardized top-two
+score margin, capped at five, then renormalizes them.
+
+To run batch generation on a Mac, transfer the search
+\`configurations.json\` and each model's \`manifest.json\`, \`candidates.npy\`,
+\`query_ids.json\`, \`catalog_item_ids.json\`, and all \`dense/*.npy\` and
+\`relevance/*.npy\` shards. Keep the environment and pipeline code available.
+Older V9.0/V6.6 bundles also need their \`final.json\`. Batch writes each
+CSV in its own identifiable directory and records its configuration,
+validation metrics, and SHA-256. The summary lists duplicate configurations
+without creating duplicate submission files.
