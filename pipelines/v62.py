@@ -522,10 +522,10 @@ def run_v62(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_co
 def train_epochs(labels, candidates, reviews, products, proxy_reviews, proxy_candidates,
                  proxy_gold, depths, tokenizer, model, device, bf16, runtime, folder,
                  key, report, deadline, publish, *, forward=cross_scores, stage="V6.2",
-                 start_epoch=0, optimizer_schedule=None, build_groups=None):
+                 start_epoch=0, optimizer_schedule=None, build_groups=None, epochs=EPOCHS):
     batch_size = runtime["effective_query_batch"]
     steps = (len(labels) + batch_size - 1) // batch_size
-    optimizer, scheduler = (v5_optimizer(model, PEAK_LR, EPOCHS * steps)
+    optimizer, scheduler = (v5_optimizer(model, PEAK_LR, epochs * steps)
                             if optimizer_schedule is None else optimizer_schedule)
     resume = folder / "resume.pt"
     state = {"epoch": start_epoch, "step": 0, "loss": 0.0, "seen": 0, "training_seconds": 0.0}
@@ -552,7 +552,7 @@ def train_epochs(labels, candidates, reviews, products, proxy_reviews, proxy_can
         publish()
 
     try:
-        while state["epoch"] < start_epoch + EPOCHS:
+        while state["epoch"] < start_epoch + epochs:
             epoch = state["epoch"]
             if device.type == "cuda":
                 torch.cuda.reset_peak_memory_stats(device)
@@ -596,7 +596,7 @@ def train_epochs(labels, candidates, reviews, products, proxy_reviews, proxy_can
             report["epochs"].append({
                 "epoch": epoch + 1, "checkpoint": str(epoch_path), "loss": state["loss"] / state["seen"], "results": rows,
                 "training_seconds": state["training_seconds"],
-                "training_pairs_per_second": state["seen"] * (1 + NEGATIVES) / state["training_seconds"],
+                "training_pairs_per_second": state["seen"] * groups.shape[1] / state["training_seconds"],
                 "peak_cuda_allocated_bytes": peak, "throughput": timing,
             })
             if optimizer_schedule is not None:

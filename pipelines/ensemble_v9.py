@@ -143,11 +143,13 @@ def paired(a, b):
             "oracle_Recall@10": float((a | b).mean())}
 
 
-def evaluate_grid(candidates, first, second, labels, ordered):
+def evaluate_grid(candidates, first, second, labels, ordered, *, depths=DEPTHS, model_names=("V6.3", "V9.0"),
+                  previous=PREVIOUS):
+    first_name, second_name = model_names
     perm = np.random.default_rng(SEED).permutation(len(labels))
     tune, hold = np.split(perm, [len(perm) // 2])
     output = {}
-    for depth in DEPTHS:
+    for depth in depths:
         ids = candidates[:, :depth]
         a, b = first[:, :depth], second[:, :depth]
         methods = {"raw": (a, b), "minmax": (minmax(a), minmax(b)),
@@ -161,24 +163,25 @@ def evaluate_grid(candidates, first, second, labels, ordered):
         for dense in (False, True):
             single = [rank_gold(ids, x, labels, dense) for x in (a, b)]
             baselines[str(dense)] = {
-                name: {"V6.3": measure(single[0][ix], eligible[name]),
-                       "V9.0": measure(single[1][ix], eligible[name]),
-                       "paired_V63_then_V9": paired(single[0][ix], single[1][ix])}
+                name: {first_name: measure(single[0][ix], eligible[name]),
+                       second_name: measure(single[1][ix], eligible[name]),
+                       (f"paired_{first_name}_then_{second_name}" if model_names != ("V6.3", "V9.0")
+                        else "paired_V63_then_V9"): paired(single[0][ix], single[1][ix])}
                 for name, ix in subsets}
             for method, (x, y) in methods.items():
                 for step in range(21):
                     w = step / 20
                     ranking = rank_gold(ids, w * x + (1 - w) * y, labels, dense)
-                    result = {"method": method, "V6.3_weight": w, "V9.0_weight": (20 - step) / 20,
+                    result = {"method": method, f"{first_name}_weight": w, f"{second_name}_weight": (20 - step) / 20,
                               "dense_fusion": dense}
                     for name, ix in subsets:
                         result[name] = measure(ranking[ix], eligible[name])
-                        result[name]["delta_V6.3"] = result[name]["Recall@10"] - baselines[str(dense)][name]["V6.3"]["Recall@10"]
-                        result[name]["delta_V9.0"] = result[name]["Recall@10"] - baselines[str(dense)][name]["V9.0"]["Recall@10"]
-                    result["delta_previous_exploratory"] = (result["full"]["Recall@10"] - PREVIOUS[depth]
-                                                           if depth in PREVIOUS else None)
-                    result["held_out_paired_vs_V63"] = paired(single[0][hold], ranking[hold])
-                    result["held_out_paired_vs_V9"] = paired(single[1][hold], ranking[hold])
+                        result[name][f"delta_{first_name}"] = result[name]["Recall@10"] - baselines[str(dense)][name][first_name]["Recall@10"]
+                        result[name][f"delta_{second_name}"] = result[name]["Recall@10"] - baselines[str(dense)][name][second_name]["Recall@10"]
+                    result["delta_previous_exploratory"] = (result["full"]["Recall@10"] - previous[depth]
+                                                           if depth in previous else None)
+                    result[(f"held_out_paired_vs_{first_name}" if model_names != ("V6.3", "V9.0") else "held_out_paired_vs_V63")] = paired(single[0][hold], ranking[hold])
+                    result[(f"held_out_paired_vs_{second_name}" if model_names != ("V6.3", "V9.0") else "held_out_paired_vs_V9")] = paired(single[1][hold], ranking[hold])
                     rows.append(result)
 
         def order(r, subset):
@@ -186,10 +189,10 @@ def evaluate_grid(candidates, first, second, labels, ordered):
 
         ranked = sorted(rows, key=lambda r: order(r, "full"), reverse=True)
         selected = max(rows, key=lambda r: order(r, "selection"))
-        mixed = max((r for r in rows if 0 < r["V6.3_weight"] < 1), key=lambda r: order(r, "selection"))
+        mixed = max((r for r in rows if 0 < r[f"{first_name}_weight"] < 1), key=lambda r: order(r, "selection"))
         for row in ranked:
             for name, _ in subsets:
-                for model in ("V6.3", "V9.0"):
+                for model in model_names:
                     row[name][f"delta_{model}_fused_baseline"] = (
                         row[name]["Recall@10"] - baselines["True"][name][model]["Recall@10"])
         output[str(depth)] = {"exploratory_grid": ranked, "selected_on_selection": selected,

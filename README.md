@@ -640,3 +640,42 @@ The JSON includes the full grid and paired counts. The Markdown includes
 exploratory ranks, configurations chosen on the seeded selection half and
 scored on the held-out half, and extra test scoring estimates. At greater
 depths, V6.3 test-prefix reuse requires the same first 100 candidates.
+
+## V6.6 continuation with cached hard negatives
+
+V6.6 keeps the V6.3 Balanced-512 semantic cross-encoder and frozen V5.1
+candidates. It starts from the established V6.3 epoch-2 checkpoint and
+trains epoch 3 with fresh AdamW, a `5e-6` peak LR, and linear decay after
+5% warmup. One listwise cross-entropy loss sees all 16 candidates per query.
+It uses six teacher negatives, four V5.1 dense negatives, one BM25 negative,
+and four random negatives. The sampler excludes gold and duplicates,
+spreads hard negatives across ranked bands, and fills exhausted source quotas
+with distinct seeded random products. The report separates the four planned
+random negatives per query from random fallback.
+
+1. Sync the notebook and modules to SageMaker. Select
+   `EXPERIMENT = "V6.6"`, `RUN_MODE = "BENCHMARK"`, and
+   `BERT_DEVICE = "auto"`. Leave both V6.6 approval flags `False` and
+   select **Restart Kernel → Run All**. The benchmark checks the pinned
+   V6.3 and V8.0 reports and the V8.0 training-only mining manifest,
+   candidate order, and score shards. A blocked report names the missing
+   or incompatible file and estimates recovery. V6.6 never regenerates
+   teacher scores.
+2. Review `artifacts/V6.6/latest.json` for the report path, throughput,
+   peak GPU memory, cache audit, and projected time through full
+   validation. The benchmark performs only short updates and discards
+   those weights. Changing the negative allocation requires a new benchmark,
+   while retaining the existing V8.0 mining cache. Budget estimates assume
+   reusable sentence vectors and report cold-cache costs separately.
+3. When approved, set `RUN_MODE = "EXPERIMENT"` and
+   `V66_ALLOW_TRAINING = True`. Restart Kernel → Run All. This resumes
+   interrupted work with the same cache and stops at `proxy_complete`
+   after epoch 3 and evaluation of a fixed 1,024-query proxy.
+4. When separately approved, set `RUN_MODE = "VALIDATE"` and
+   `V66_ALLOW_FULL_VALIDATION = True`. A single 200-candidate scoring
+   pass supplies all four reported depths. The report compares
+   V6.6 + V8.0 against V6.3 + V8.0 with both independently selected
+   weights and identical fusion settings on the same held-out rows.
+
+The proxy and full-validation score bundles stay under the V6.6 run
+directory. V6.6 exposes no FINAL mode.
