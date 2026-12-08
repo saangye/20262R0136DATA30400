@@ -689,3 +689,19 @@ directory. The FINAL report, CSV, and CPU ensemble inputs are written to
 The bundle contains ordered query IDs, candidate IDs, dense cosine scores,
 raw cross-encoder scores, and a manifest binding them to the checkpoint.
 `final.json` records whether full validation had been completed.
+
+### V6.3 + V8.0 + V9.0 cached ensemble
+
+Run from the SageMaker project terminal:
+
+```bash
+python -m pipelines.ensemble_three --artifacts artifacts --data-dir .
+```
+
+This CPU-only sweep checks all three cached validation runs, compares the
+individual models and all pairwise combinations, and tests three-model
+weights in 0.10 increments. Pairwise weights use 0.05 increments. It
+reports exploratory maxima separately from results on the seeded held-out
+half. Missing or incompatible validation artifacts stop the run. FINAL
+cost estimates count only compatible cached score blocks and never run
+inference. Outputs are under `artifacts/diagnostics/v63-v80-v90-ensemble/`.
