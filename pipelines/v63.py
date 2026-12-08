@@ -337,11 +337,20 @@ def load_cross(folder, report, model):
 
 def final(folder, report, data, data_dir, cache, base, retriever, source, device,
           bf16, width, depth, forward, deadline, started, *, parent_folder=None, model_report=None, tokenize_inputs=None,
-          model_loader=None, inference_base=None):
+          model_loader=None, inference_base=None, save_pair_scores=False):
     output = folder / f"final-depth-{depth}"
     test_hash = auto_digest(data_dir / "test_queries.json")[:16]
     name = f"test-{test_hash}"
     selection = report["v7"]["selection"]
+    model_folder, selected_report = model_report if model_report else (folder / "cross", report)
+    bundle = output / name
+    if save_pair_scores:
+        if tokenize_inputs is not None:
+            raise ValueError("Saved dense scores require the frozen encoder input path")
+        from .v9 import dense_scores, pair_files
+
+        output = bundle
+        checkpoint_hash = auto_digest(model_folder / "best.pt")
     if device.type == "cuda":
         torch.cuda.reset_peak_memory_stats(device)
     try:
@@ -357,14 +366,20 @@ def final(folder, report, data, data_dir, cache, base, retriever, source, device
             reviews = prepare_sentences(folder / "sentences" / name, split_reviews(data["test"]),
                                          tokenizer, encoder, device, deadline,
                                          reuse_from=parent_folder / "sentences" / name if parent_folder else None)
+            if save_pair_scores:
+                pair_files(bundle, candidates, data["test"], data["item_ids"],
+                           configuration={"fingerprint": selected_report["fingerprint"],
+                                          "epoch": selected_report["best_epoch"],
+                                          "checkpoint_sha256": checkpoint_hash, "subset": name})
+                dense_scores(bundle / "dense", candidates, data["test"], cache / "catalog.npy",
+                             tokenizer, encoder, device, deadline)
             del encoder
             tokenizer, model = (model_loader or load_reranker)(inference_base or base, device)
         else:
             tokenizer, model = load_reranker(base, device)
             reviews, products = tokenize_inputs(data, tokenizer)
-        model_folder, selected_report = model_report if model_report else (folder / "cross", report)
         load_cross(model_folder, selected_report, model)
-        scores, timing = score_cache(output / name, reviews, candidates, products, tokenizer, model,
+        scores, timing = score_cache(bundle / "relevance" if save_pair_scores else bundle, reviews, candidates, products, tokenizer, model,
                                      device, bf16, report["benchmark"]["v63"]["inference_batch"],
                                      deadline, forward=forward)
         ranked = rerank(candidates, scores, "fusion")
@@ -374,7 +389,9 @@ def final(folder, report, data, data_dir, cache, base, retriever, source, device
                   "peak_cuda_bytes": torch.cuda.max_memory_allocated(device) if device.type == "cuda" else None}
     except AutoBudgetReached:
         result = {"status": "budget_paused"}
-    model_folder = model_report[0] if model_report else folder / "cross"
+    if save_pair_scores:
+        result.update(full_validation_performed="full_validation" in selected_report,
+                      score_bundle=str(bundle), checkpoint_sha256=checkpoint_hash)
     result.update(experiment_id=report["experiment_id"], mode="FINAL", depth=depth,
                   candidate_generator=selection["generator"],
                   checkpoint=str(model_folder / "best.pt"), runtime_seconds=time.monotonic() - started)

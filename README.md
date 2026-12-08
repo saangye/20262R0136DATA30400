@@ -677,5 +677,15 @@ random negatives per query from random fallback.
    V6.6 + V8.0 against V6.3 + V8.0 with both independently selected
    weights and identical fusion settings on the same held-out rows.
 
+5. To generate a submission, explicitly set `RUN_MODE = "FINAL"` after
+   `proxy_complete`. Choose `V66_FINAL_DEPTH` from 50, 100, 150, or 200
+   (default 100). Full validation is optional. FINAL uses V6.6's selected
+   weights and compatible V5.1 retrieval and V6.3 test sentence caches.
+   Repeating FINAL with the same settings resumes incomplete shards.
+
 The proxy and full-validation score bundles stay under the V6.6 run
-directory. V6.6 exposes no FINAL mode.
+directory. The FINAL report, CSV, and CPU ensemble inputs are written to
+`artifacts/V6.6/<run>/final-depth-<depth>/test-<fingerprint>/`.
+The bundle contains ordered query IDs, candidate IDs, dense cosine scores,
+raw cross-encoder scores, and a manifest binding them to the checkpoint.
+`final.json` records whether full validation had been completed.

@@ -21,7 +21,7 @@ from .semantic_reviews import SemanticForward, prepare_sentences, split_reviews
 from .v6 import compare_depths, load_reranker
 from .v51 import V5_SPLIT
 from .v62 import benchmark, fingerprint, retrieval_cache, score_cache, train_epochs, training_step
-from .v63 import frozen_encoder, load_cross, semantic_products
+from .v63 import final, frozen_encoder, load_cross, semantic_products
 from .v9 import dense_scores, pair_files
 
 
@@ -194,12 +194,14 @@ def evaluate(candidates, scores, v63, v8, labels, ids, depths, size):
 def run_v66(data_dir, output, mode, checkpoint, device_setting, *, verify_course_sizes=True):
     if mode == "SMOKE":
         return smoke(output)
-    if mode not in {"BENCHMARK", "EXPERIMENT", "VALIDATE"}:
-        raise ValueError("V6.6 supports SMOKE, BENCHMARK, EXPERIMENT, and VALIDATE")
+    if mode not in {"BENCHMARK", "EXPERIMENT", "VALIDATE", "FINAL"}:
+        raise ValueError("V6.6 supports SMOKE, BENCHMARK, EXPERIMENT, VALIDATE, and FINAL")
     if mode == "EXPERIMENT" and not settings.V66_ALLOW_TRAINING:
         raise ValueError("Review BENCHMARK and enable V66_ALLOW_TRAINING before EXPERIMENT")
     if mode == "VALIDATE" and not settings.V66_ALLOW_FULL_VALIDATION:
         raise ValueError("Review the proxy and enable V66_ALLOW_FULL_VALIDATION before VALIDATE")
+    if mode == "FINAL" and settings.V66_FINAL_DEPTH not in FULL_DEPTHS:
+        raise ValueError("V66_FINAL_DEPTH must be 50, 100, 150, or 200")
     started = time.monotonic()
     device = bert_device(device_setting)
     bf16 = settings.AUTO_BF16 and device.type == "cuda" and torch.cuda.is_bf16_supported()
@@ -213,7 +215,7 @@ def run_v66(data_dir, output, mode, checkpoint, device_setting, *, verify_course
     parent = output / "V6.3" / V63
     v8_parent = output / "V8.0" / V8
     source = read_json(parent / "report.json")
-    v8 = read_json(v8_parent / "report.json")
+    v8 = read_json(v8_parent / "report.json") if mode != "FINAL" else None
     if (source["status"] != "complete" or source["best_epoch"] != 2
             or source["v7"]["selection"]["generator"] != "V5.1"
             or source["configuration"]["prefix_fraction"] != .25):
@@ -226,7 +228,7 @@ def run_v66(data_dir, output, mode, checkpoint, device_setting, *, verify_course
     if verify_course_sizes:
         check_course_counts(data["stats"])
     train, val, split = validation_split(data["labels"], data["item_ids"], data["train_ids"])
-    if (split != source["split_id"] or split != v8["split_id"] or (verify_course_sizes and
+    if (split != source["split_id"] or (v8 is not None and split != v8["split_id"]) or (verify_course_sizes and
             (split != V5_SPLIT or settings.SEED != 42 or (len(train), len(val)) != (16000, 4000)))):
         raise ValueError("V6.6 needs the original 16,000/4,000 split and seed")
     identity, cache = retrieval_cache(data_dir, output, base, retriever, split, device)
@@ -244,6 +246,18 @@ def run_v66(data_dir, output, mode, checkpoint, device_setting, *, verify_course
         "experiment_id": "V6.6", "configuration": config, "fingerprint": key, "split_id": split,
         "epochs": [], "training_seconds": 0., "artifacts": {"report": str(path), "resume": str(cross / "resume.pt")},
     }
+    if mode == "FINAL":
+        if (not report.get("proxy_complete") or report.get("fingerprint") != key
+                or report.get("split_id") != split or report.get("best_epoch") != config["epoch"]):
+            raise ValueError("Complete the matching V6.6 EXPERIMENT before FINAL")
+        if report.get("benchmark", {}).get("inference_batch", 0) < 1:
+            raise ValueError("The V6.6 experiment report is missing its inference batch size")
+        check_checkpoint(folder, report)
+        inference_report = {**report, "v7": {"selection": {"generator": "V5.1"}},
+                            "benchmark": {"v63": report["benchmark"]}}
+        return final(folder, inference_report, data, data_dir, cache, base, retriever, retriever_report,
+                     device, bf16, min(500, len(data["documents"])), settings.V66_FINAL_DEPTH,
+                     SemanticForward(.25), deadline, started, parent_folder=parent, save_pair_scores=True)
     if mode == "BENCHMARK" and "estimate" in report:
         return report
     if mode != "BENCHMARK" and "estimate" not in report:
