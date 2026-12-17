@@ -798,3 +798,95 @@ Older V9.0/V6.6 bundles also need their \`final.json\`. Batch writes each
 CSV in its own identifiable directory and records its configuration,
 validation metrics, and SHA-256. The summary lists duplicate configurations
 without creating duplicate submission files.
+
+## CPU data exploration for exact product identification
+
+Run from the repository root on the Mac in the existing `esci-env`. The
+audit uses the four local course files and writes aggregate output to a new
+directory. It reads review and catalog text locally and never prints it.
+
+```bash
+conda activate esci-env
+python -m tools.product_eda run --data-dir . --out artifacts/product-eda/schema
+```
+
+For error analysis and actual validation lift, export a compact score bundle
+from SageMaker. Create `~/SageMaker/eda-transfer/` and upload
+`tools/product_eda.py` into it. The script can import the existing AWS
+pipeline code through `PYTHONPATH` without a Git pull. From the project root:
+
+```bash
+mkdir -p "$HOME/SageMaker/eda-transfer"
+PYTHONPATH="$PWD" python "$HOME/SageMaker/eda-transfer/product_eda.py" export-scores \
+  --data-dir . --artifacts artifacts --out "$HOME/SageMaker/eda-transfer/validation.npz"
+```
+
+Download the two files below and place them in `artifacts/product-eda-input/`
+on the Mac.
+
+| SageMaker path | Local filename | Size |
+| --- | --- | --- |
+| `~/SageMaker/eda-transfer/validation.npz` | `validation.npz` | Up to about 9.6 MB before compression |
+| `artifacts/diagnostics/submission-search/selected-ensemble.json` (or `configurations.json` in the same directory) | `ensemble.json` | A few KB for the selected configuration, larger for the full search |
+
+Use the exact configuration that produced the public score if it differs
+from the saved search winner. The report records the configuration actually
+evaluated. The exporter checks the model reports, aligned validation candidates
+resolved from the frozen V5.1 cache, and the V6.3 and V8.0 validation score
+shards. Known score sources are:
+
+- `artifacts/V6.3/69c6632b070bd37c/cross/full-epoch-2/`
+- `artifacts/V8.0/ee9ea5647157b721/cross/full-epoch-1/`
+
+The existing diagnostics loader verifies the published validation metrics.
+FINAL scores and checkpoints are unnecessary. To run the full local probe:
+
+```bash
+python -m tools.product_eda run --data-dir . \
+  --scores artifacts/product-eda-input/validation.npz \
+  --configuration artifacts/product-eda-input/ensemble.json \
+  --out artifacts/product-eda/validation
+```
+
+Outputs are `report.json`, `report.md`, `review-temporal.png`, and, with
+validation scores, `signal-lift.png`. The temporal audit compares timestamp
+coverage and within-query spans across splits, reports category concentration
+in aggregate, and measures explicit product-year coverage and compatibility.
+Dates in IDs, labels, review-derived candidate dates, and implicit listing
+order are excluded from scoring.
+
+The score probes preserve the exact ensemble top ten and fill the rest of a
+shortlist of up to 30 using a fixed neural and dense rank vote. They use a
+small fusion grid on the original selection half and report paired gains and
+losses on the existing held-out half. Catalog frequencies are fit without
+query labels. Category paths are descriptive. All probed ranking features
+use fields available for test queries and unseen catalog products. A measured
+gain supports a reranking experiment. Recovery of products absent from the
+top 200 requires a separate candidate-generation experiment.
+
+## V10 · CPU hybrid retrieval
+
+Use the local `esci-env` kernel and start from the project root. Skip the
+optional package-install cell. In the setup cell select `EXPERIMENT = "V10"`,
+`RUN_MODE = "PREFLIGHT"`, and `BERT_DEVICE = "cpu"`. Run the setup,
+experiment execution, and report cells. Preflight verifies the original
+validation split, transferred epoch-3 checkpoint and published V5.1
+candidate recall. The notebook reads the extracted files under
+`artifacts/V5.1/` and `artifacts/V6/`.
+
+Set `RUN_MODE = "EXPERIMENT"` and rerun those same cells to do the full
+comparison. V10 uses the existing V0 BM25 formula. Title-weighted BM25
+adds three times the title-only score to the score for the other metadata
+fields combined. The two weighted RRF sweeps use only ranks. The migrated
+test cosine files provide no aligned validation cosines.
+
+The V10 report is under `artifacts/V10/<fingerprint>/report.json`. It
+contains selection, held-out, and exploratory full-validation metrics,
+paired coverage at the requested depths, and the Hybrid@100/150 versus
+Dense@200 comparison. `bm25/` and `title_bm25/` contain atomic candidate
+and score batches. The two `*_selected.npz` files contain ordered validation
+candidate indices and `alignment.npz` maps rows and catalog positions to
+IDs. Run the same setup and execution cells after interruption to reuse
+completed lexical batches. Peak process RSS is a cumulative high-water
+mark of the current kernel. Restart the kernel before V10 if you want
+memory measurements isolated from earlier experiments.
