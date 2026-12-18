@@ -890,3 +890,136 @@ IDs. Run the same setup and execution cells after interruption to reuse
 completed lexical batches. Peak process RSS is a cumulative high-water
 mark of the current kernel. Restart the kernel before V10 if you want
 memory measurements isolated from earlier experiments.
+
+## V11 CPU metadata-aware ranking
+
+Use the local kernel with LightGBM 4.6.0 and its OpenMP runtime. Set
+`EXPERIMENT = "V11"`, `BERT_DEVICE = "cpu"`, and `RUN_MODE = "SMOKE"`.
+Run the setup, execute, and report cells, skipping the package-install cell.
+Restore the missing paths shown by SMOKE under the same `artifacts/` paths
+as on AWS. The mining manifest alone is sufficient for locating the original
+V8.0 validation candidates. Weights are unnecessary.
+
+Run `EDA` for aggregate input analysis, `EXPERIMENT` for five-fold selection
+and held-out evaluation, and `FINAL` after inspecting the report. FINAL only
+writes configurations that improved on the archived ensemble on both
+partitions. It uses both completed FINAL bundles. Outputs are stored under
+`artifacts/V11/`. EXPERIMENT reuses cached feature batches and completed
+cross-validation configurations. The first batch records feature-time and
+storage projections. The EDA and training-only memory proxy have separate
+reports. Memory features are excluded from primary submissions because
+standard validation gold products have no eligible training profile.
+
+## V14 temporal reranking on local CPU
+
+From the repository root in `esci-env`, run
+`python -m tools.v14_temporal`. The script requires the V11-D report,
+validation feature cache, selection/held-out predictions, and the original
+frozen V5.1 catalog embeddings. It verifies the recorded dataset and score
+digests and reproduces V11-D's held-out predictions. Date targets come from
+the original training partition. Training-product estimates are
+out-of-fold. Metadata TF-IDF uses only catalog text for vocabulary and IDF.
+The nearest-neighbor estimator uses the existing catalog embeddings.
+
+The script stores estimators' catalog predictions, held-out rankings,
+and metrics under `artifacts/V14/<fingerprint>/`. Ranker selection uses
+three-fold predictions inside the existing selection partition.
+A selected improvement must have a positive lower bound on its paired
+95% held-out bootstrap interval to produce a separate submission.
+That branch requires the existing V11 test feature cache and both FINAL
+score bundles. LightGBM uses the existing single-threaded settings.
+Run `python -m tools.v14_metadata_proxy` for the separate 3+2 review
+metadata-memory stress test.
+
+## V15 probabilistic metadata reranking on local CPU
+
+From the repository root in `esci-env`, run `python -m tools.v15_metadata`.
+The CatBoost comparison uses CatBoost 1.2.10 when installed. The other
+configurations run with the existing LightGBM environment. Both rankers use
+one training thread. The script consumes V11 validation/test feature
+batches and V14 temporal profiles and replays V14-B before fitting
+new temporal estimators. Candidates remain the frozen V5.1 top 200.
+
+Outputs are under `artifacts/V15/<fingerprint>/`. The report records the
+selection and held-out comparisons and the submission paths. V14-D is an
+exploratory submission. New variants must improve over V14-B on selection
+and show a positive held-out change before submission generation. Completed
+validation scores and final raw scores can be reused. For CPU refusion,
+read `final-<model>.npy` and `final-alignment.npz`, convert each raw
+score row to reciprocal ranks with offset 20, and combine with the
+recorded weights before selecting the top ten. Preserve query and
+candidate ordering from the alignment file.
+
+Run `python -m tools.v15_metadata_ablation --run artifacts/V15/<fingerprint>`
+after V15 to isolate helpful-vote compatibility with the same temporal
+features, CPU ranker, candidates, and folds as V15-P.
+
+## V16 product-level metadata memory
+
+From the repository root in `esci-env`, run
+`python -m tools.v16_metadata_memory`. The script uses V15 top-10 cached
+scores on the original unseen-product holdout. A separate 3+2 review
+proxy rebuilds catalog BM25 top-200 using only the two query reviews.
+The original five-review neural rankings are inappropriate as the proxy
+baseline. Product IDs are disjoint between selection and held-out proxy
+queries, duplicate reference reviews are excluded, and half of each proxy
+partition has gold memory deliberately withheld as a stress test.
+
+Reports are under `artifacts/V16/<fingerprint>/`. The script locks the
+mode and weight on selection products and checks held-out gain, withheld
+controls, and original unseen validation before writing a submission.
+When that gate passes, it writes final fused scores, candidate indices,
+and a separate CSV using the immutable V15 test bundle and ID mapping.
+
+## V17 selective CPU top-500 expansion
+
+From the repository root in `esci-env`, run `python -m tools.v17_expand`.
+The script verifies the frozen Dense top-500 against the original top-200,
+reuses V15 predictions and compatible V11 lexical features, and keeps
+LightGBM single-threaded. Its lightweight ranker scores the full pool with
+Dense ranks, BM25, attributes and temporal features. Calibration uses
+selection-fold predictions. The selective variants can replace the tenth
+V15 result with one expanded candidate while keeping the first nine in order.
+The legacy archives do not provide aligned full top-500 cosine scores.
+
+Results, lexical batches, training-fold scores and the lightweight model
+are written under `artifacts/V17/<fingerprint>/`. A separate submission is
+created only when selection improves and the paired held-out confidence
+interval is positive. The V15 submission remains available.
+
+## V19 learned metadata matching
+
+In the local `esci-env`, run `python -m tools.v19_matching` from the
+repository root. The script uses the original training partition to make
+review-disjoint 3+2 pairs and uses separate products for training,
+calibration, selection and proxy evaluation. Candidate calibration uses
+a lexical top-200 proxy and the original unseen evaluation uses frozen V17
+rankings and existing V15 scores. Five-review comparisons average
+balanced subsets. Reports and fitted correction models are under
+`artifacts/V19/<fingerprint>/`. The submission gate requires improvement
+on selection, the seen proxy and the original unseen held-out set.
+To capture verbose logs, redirect stdout and stderr to
+`artifacts/V19/execution.log`.
+
+## V20 selective metadata promotion
+
+Run `python -m tools.v20_promotion` in the local `esci-env` from the
+repository root. It reuses the V19 matching model and calibration, V17's
+held-out top ten, and cached V15/V17/neural scores. The review-disjoint
+proxy combines catalog BM25 and word/character TF-IDF. Thresholds are
+selected on proxy selection products. The first nine V17 ranks are fixed,
+and only a candidate outside the current top ten can replace rank ten.
+Proxy estimates and original five-review unseen results are reported
+separately under `artifacts/V20/<fingerprint>/`. The experiment preserves
+V17 as the submission because a review-disjoint proxy with comparable
+neural scores requires additional inference.
+
+## V21 matched neural review-disjoint diagnostics
+
+The local and RunPod entry points are `python -m tools.v21_neural` and
+`python -m tools.v21_cpu`. See the [V21 runbook](tools/V21_RUNBOOK.md)
+for the dependency manifest, staged commands, privacy boundary and
+runtime estimates. V21 uses held-out neural products for the proxy and
+keeps a fixed neural fusion as its proxy baseline. V15 and V17's
+supervised stages used the original validation labels, so the V21 proxy
+does not describe that baseline as an exact V17-D reproduction.

@@ -43,7 +43,7 @@ def ranks(score):
     return np.argsort(np.argsort(-score, axis=1, kind="stable"), axis=1, kind="stable") + 1
 
 
-def rank_predictions(candidates, models, config, dense=None):
+def rank_predictions(candidates, models, config, dense=None, *, limit=10):
     depth = config["depth"]
     weight_map = config["weights"]
     if type(depth) is not int or not 10 <= depth <= candidates.shape[1]:
@@ -82,7 +82,7 @@ def rank_predictions(candidates, models, config, dense=None):
             signal = dense[:, :depth]
             value = (1. / (k + ranks(signal)) if fusion == "rrf" else normalize(signal, method, t))
             total = (1 - w_dense) * total + w_dense * value
-    order = np.argsort(-total, axis=1, kind="stable")[:, :10]
+    order = np.argsort(-total, axis=1, kind="stable")[:, :limit]
     return np.take_along_axis(candidates[:, :depth], order, axis=1)
 
 
