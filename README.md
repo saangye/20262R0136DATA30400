@@ -5,9 +5,9 @@ Given five reviews, rank the ten most likely products from a catalog of
 Kaggle Public Recall@10**. Recall@10 counts a query as correct when its
 gold product appears anywhere in the first ten predictions.
 
-## 1. Reproduce the submitted CSV
+## 1. Reproduce the submitted CSV result.
 
-The verified path runs on CPU. It recomputes the final ranking from
+This reproducion recomputes the final ranking from
 frozen model scores, candidate IDs and upstream rankings.
 
 ### Set up the environment
