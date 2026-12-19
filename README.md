@@ -46,7 +46,7 @@ The script writes `2022320108_final.csv` in the repository root.
 
 The verified output has 19,858 queries and ten distinct valid product IDs per query. 
 
-## 2. Rebuild the final pipeline from scatch (Estimated runtime: 10+ hours on NVIDiA L4)
+## 2. Rebuild the final pipeline from scatch (Estimated runtime: 10+ hours on NVIDIA L4)
 
 Use a CUDA host with BF16 support, a compatible CUDA-enabled PyTorch
 installation, and room for training checkpoints and inference caches.
@@ -64,12 +64,13 @@ bash run_from_scratch.sh --check
 bash run_from_scratch.sh --output artifacts/scratch-final
 ```
 
-The first command checks the inputs and CUDA BF16 support without training.
+The first command checks the inputs and CUDA BF16 support without training. Run it seperately before the second command.
 The second command retrains the models in the fixed final configuration
 and writes `artifacts/scratch-final/2022320108_final.csv`. It uses seed 42
 and the original product-grouped split. If inputs live elsewhere, pass
 `--data`, `--bert` or `--electra`. For a budget pause, rerun with the same
-output directory and increase `--budget-minutes` if needed.
+output directory and increase `--budget-minutes` if needed. It is currently set to 720 (12 hours) 
+Go to /tools/train_final_from_scratch.py to find it and edit the default value.
 
 
 ## 3. Final method and experiment history
