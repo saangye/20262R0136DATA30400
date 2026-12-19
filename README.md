@@ -15,8 +15,8 @@ frozen model scores, candidate IDs and upstream rankings.
 From the root of the cloned repository, run:
 
 ```bash
-conda env create -f environment.yml
-conda activate esci-env
+conda env create -f environment.yml -n data304-2022320108
+conda activate data304-2022320108
 ```
 
 ### Restore the artifacts
