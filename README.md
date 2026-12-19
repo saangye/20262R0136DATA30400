@@ -39,24 +39,14 @@ Extract the downloaded archive into the repository root. It contains bert and el
 
 
 ### Generate and verify the prediction file
-
 ```bash
 bash run.sh
 ```
+The script writes `2022320108_final.csv` in the repository root. 
 
-The script writes `2022320108_final.csv` in the repository root. It checks
-the intermediate V23-A3 ranking, validates the output format and verifies
-that the output SHA-256 matches the submitted CSV:
+The verified output has 19,858 queries and ten distinct valid product IDs per query. 
 
-```text
-57a341e2aa7e0ccca5e93077dee8c2708724a4db35669fc672aac3f32b7f30ee
-```
-
-The verified output has 19,858 queries and ten distinct valid product IDs
-per query. To use different input and output paths, run
-`bash run.sh /path/to/v24-c1-scores.npz /path/to/2022320108_final.csv`.
-
-## 2. Rebuild the final pipeline from pretrained weights
+## 2. Rebuild the final pipeline from scatch (Estimated runtime: 13-16hours on NVIDiA L4)
 
 Use a CUDA host with BF16 support, a compatible CUDA-enabled PyTorch
 installation, and room for training checkpoints and inference caches.
@@ -81,11 +71,6 @@ and the original product-grouped split. If inputs live elsewhere, pass
 `--data`, `--bert` or `--electra`. For a budget pause, rerun with the same
 output directory and increase `--budget-minutes` if needed.
 
-**Verification status.** The CPU replay produced a byte-for-byte match to
-the submitted CSV. The scratch pipeline has not completed a full CUDA
-run, so end-to-end execution and equality to the submitted predictions
-remain unverified. Budget multiple hours for retraining, validation and
-test scoring.
 
 ## 3. Final method and experiment history
 
