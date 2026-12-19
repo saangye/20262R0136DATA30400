@@ -46,7 +46,7 @@ The script writes `2022320108_final.csv` in the repository root.
 
 The verified output has 19,858 queries and ten distinct valid product IDs per query. 
 
-## 2. Rebuild the final pipeline from scatch (Estimated runtime: 13-16hours on NVIDiA L4)
+## 2. Rebuild the final pipeline from scatch (Estimated runtime: 10+ hours on NVIDiA L4)
 
 Use a CUDA host with BF16 support, a compatible CUDA-enabled PyTorch
 installation, and room for training checkpoints and inference caches.
