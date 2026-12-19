@@ -120,7 +120,7 @@ def estimates(bench, train_count, val_count, catalog_count, proxy_count, test_co
                            + (train_count + val_count + test_count) * width * 16 + 12 * 1024**3)}
 
 
-def run_v63(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_course_sizes=True):
+def run_v63(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_course_sizes=True, frozen_only=False):
     if mode not in {"SMOKE", "EXPERIMENT", "FINAL"}:
         raise ValueError("Choose SMOKE, EXPERIMENT, or FINAL for V6.3")
     device = bert_device(device_setting)
@@ -152,7 +152,8 @@ def run_v63(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_co
         source["configuration"]["max_tokens"] != settings.BERT_MAX_LENGTH or
         source["configuration"]["base_checkpoint"] != base.name):
         raise ValueError("V5.1 checkpoint report is incompatible")
-    previous = v61_report(output_dir, split, required=verify_course_sizes and mode != "FINAL") if mode != "FINAL" else {}
+    previous = (v61_report(output_dir, split, required=verify_course_sizes)
+                if mode != "FINAL" and not frozen_only else {})
     proxy = np.sort(np.random.default_rng(settings.SEED).choice(
         len(val_rows), min(256, len(val_rows)), replace=False))
     proxy_hash = hashlib.sha256(proxy.astype("<i8").tobytes()).hexdigest()
@@ -167,6 +168,8 @@ def run_v63(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_co
                          learning_rate=2e-5, v7_negatives="4 V5.1 hard + 4 random",
                          v63_negatives="8 selected-generator rank-band hard",
                          fusion="0.75 cross / 0.25 retrieval RRF, offset 20")
+    if frozen_only:
+        configuration["frozen_only"] = True
     key = fingerprint({"retrieval": identity, "configuration": configuration})
     folder = output_dir / "V6.3" / key[:16]
     path = folder / "report.json"
@@ -230,6 +233,10 @@ def run_v63(data_dir, output_dir, mode, checkpoint, device_setting, *, verify_co
         report["v51_recall_at_10"] = float((val_ranks[:, :10] == gold[:, None]).any(axis=1).mean())
         work = folder / "V7"
         v7_report = report["v7"]
+        if frozen_only and "selection" not in v7_report:
+            v7_report["selection"] = {"generator": "V5.1",
+                                      "criterion": "Fixed historical final configuration"}
+            publish()
         if "selection" not in v7_report:
             tokenizer, model = late_encoder(base, retriever, source, device, dimension)
             product_ids = v7.product_ids(tokenizer, data["documents"])
