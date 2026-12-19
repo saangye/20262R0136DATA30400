@@ -65,14 +65,19 @@ def replay(bundle, output):
             raise FileExistsError(output)
         print(f"Already verified {output}")
         return
+    print("Loading cached scores...", flush=True)
     with np.load(bundle, allow_pickle=False) as archive:
         a = {k: archive[k] for k in archive.files}
     ids = a["ids"]
     if ids.shape != (19858, 500) or len(set(a["queries"])) != 19858 or len(set(a["items"])) != 50000:
         raise ValueError("Unexpected test or catalog dimensions")
     predictions = []
-    for start in range(0, len(ids), 256):
-        sl = slice(start, start + 256)
+    total = len(ids)
+    next_progress = 10
+    print(f"Ranking {total:,} queries on CPU...", flush=True)
+    for start in range(0, total, 256):
+        stop = min(start + 256, total)
+        sl = slice(start, stop)
         c, raw, p, bert, electra, anchor, old19, old20, old20d = (
             a[k][sl] for k in ("ids", "raw", "p", "V6.3", "V8.0", "anchor", "V19-C", "V20-C", "V20-D")
         )
@@ -86,6 +91,10 @@ def replay(bundle, output):
         answer = resolve(c, raw, p, bert, electra, blank, refs, ready, None, None,
                          .32, ("C1-relative-metadata",))
         predictions.append(answer["C1-relative-metadata"][0])
+        percent = 100 * stop // total
+        if percent >= next_progress:
+            print(f"  {stop:,}/{total:,} queries ({percent}%)", flush=True)
+            next_progress = (percent // 10 + 1) * 10
     candidate = output.with_name("." + output.name + ".verify.csv")
     if candidate.exists():
         raise FileExistsError(candidate)
