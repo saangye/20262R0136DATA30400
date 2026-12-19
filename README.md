@@ -18,6 +18,8 @@ From the root of the cloned repository, run:
 conda env create -f environment.yml -n data304-2022320108
 conda activate data304-2022320108
 ```
+If conda is unavailable, install Miniforge before creating the environment below. 
+https://github.com/conda-forge/miniforge#unix-like-platforms-macos-linux--wsl
 
 ### Restore the artifacts
 
